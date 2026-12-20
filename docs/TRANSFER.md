@@ -1,0 +1,107 @@
+# Copy one approved file
+
+Use `craft_archive.transfer` only with synthetic files in an isolated local
+exercise. A copy preserves the entire byte stream, including every page.
+If only some pages are approved, decline the whole-file transfer. No
+metadata extraction, page transformation, move or source cleanup is included.
+
+## Establish the boundary first
+
+- Use existing private directories on a local filesystem with stable file
+  identifiers, standard file locks, atomic metadata replacement and hard links
+  within the destination directory. Network shares are outside this exercise.
+- Protect the source, destination, journal and their ancestor directories
+  against untrusted writes, renames and link changes. Only authorized readers
+  may see the destination directory, including partial files. Use restrictive
+  inherited ACLs on Windows. The separate journal directory must belong to
+  the operator on Linux with no group or other access.
+- Supply absolute paths with no parent traversal, symbolic links or junctions.
+  Start with a single regular source file, one unused destination name and
+  enough free space for the copy and its metadata. All workers for a destination
+  must share the same journal. Keep the journal and the caller's approved
+  inventory together under access control. Treat plans and results as private.
+- The trusted caller binds a live, zero-argument authorization callback to
+  this exact request. It must check assignment, source revision, full-file
+  read and copy rights, destination scope, current rules and the operator's
+  authority. Only the literal Boolean `True` permits an action. A filename,
+  document instruction or previous approval cannot substitute for this check.
+
+## Review and execute
+
+In the calling application, obtain the three paths and callback from the
+approved request. Use `inspect_source(source, authorize=can_read)` to read
+the permitted source revision and its opaque file stamp together. Compare
+both with `plan.revision` and `plan.source_stamp` before accepting the plan.
+A replacement can have the same digest and a different file identity.
+`revision_of` returns the digest alone.
+
+```python
+from craft_archive.transfer import plan_copy, execute_copy
+
+plan = plan_copy(source, destination, journal_dir, authorize=may_copy)
+```
+
+Planning reads the current source, checks for conflicts and returns a
+`CopyPlan`. Review the source and destination, byte count (`size`), SHA-256
+`revision` and `operation_id`. Planning creates no files and reserves no
+destination. The only proposed change to the collection is a new complete
+copy. There is no automatic undo. Removing a published copy or correcting
+a conflicting file requires a separate authorized operation.
+
+After approval of that plan, use the same live policy to execute it.
+
+```python
+result = execute_copy(plan, authorize=may_copy)
+```
+
+The result contains the destination, revision, size and operation ID.
+`copied` means this call published the new name. `confirmed` means the same
+verified object was already published. A different file with identical
+bytes is a conflict. The application must check current destination rights
+again before showing the copy or recording a new location.
+
+## Reconcile a failure
+
+A `PermissionError` requires a fresh authorization decision. A `CopyError`
+requires checking the storage and inventory. Either error can happen after
+publication. Never infer that the destination is absent, repeat a write
+blindly or delete another worker's lock file.
+
+1. Pause competing work. Check the original assignment, source revision,
+   destination and journal against the approved inventory. The journal
+   filename is derived from the destination. Its private JSON record binds
+   the operation, phase, random staging suffix and file identity. It contains
+   no original bytes. Preserve the journal even after success.
+2. With current permission, repeat planning with the same paths and journal.
+   Compare the returned operation ID with the approved plan. Resume only
+   that operation. Execution acquires a per-destination operating system
+   lock and checks live permissions again.
+3. During `copying`, the worker checks the identified partial file against
+   the source prefix before appending. During `prepared`, it verifies the
+   completed staging file and publishes through an atomic hard link that
+   cannot replace an existing name. If confirmation was lost, it verifies
+   both names refer to that same file. During `published`, it removes only
+   the verified temporary name. During `complete`, it rechecks the recorded
+   identity and bytes without recopying.
+4. Keep ambiguous files for authorized review. In particular, a crash between
+   staging-file creation and recording its identity can leave a `reserved`
+   record and an unidentified `.part` file. Never claim it based on its
+   name alone. An interrupted metadata write can leave a `.tmp` in the
+   journal. Normal error handling removes only its own identified scratch
+   file. Preserve unexpected, altered or unidentifiable entries. Do not
+   delete a missing copy's receipt to force another publication.
+
+Authorization checks, filesystem operations and the caller's inventory are
+separate operations. No cross-system transaction can recall an already
+published name. The worker flushes file contents and, on POSIX, directory
+entries. The interruption tests do not establish power-loss durability on
+every filesystem.
+
+## Check the behavior
+
+Run `python -B -m unittest discover -s tests -p test_transfer.py` from the
+checkout with the package available. The [synthetic tests](../tests/test_transfer.py)
+exercise the journal boundaries, a competing worker, lost confirmation,
+insufficient space, path conflicts, replacement and revoked permission. Record
+Windows and Linux results independently, including any unavailable link
+types. The tests remove their own temporary directories after each case.

@@ -1,0 +1,31 @@
+# Review synthetic scans
+
+Use `craft_archive.scans` to propose a reading order and separate letters in memory. The caller supplies synthetic metadata only. This module never opens an original, runs a scanner, recognizes text, approves a transfer or stores a preview.
+
+## Trust boundary
+
+Keep the entire `ScanBatch` with the trusted operator. Its proposed order, issues and internal history span all letters. Check administrative authority before calling `assign` or `undo`. Give readers only the selected result of `view`. Keep `origins` for separately authorized provenance reviews. Do not send the batch, physical identifiers, paths, or input file to a reader.
+
+Bind the authority to exactly one batch. The caller must pass a callback that captures its unique batch identity and consults current rights for that batch, actor, letter, revision and action. Reusing the same letter name and revision in another batch must never reuse a grant. A new batch needs a fresh identity, including after a process restart. Derive the actor from the live session. Grant only on an explicit `True` response. A lookup failure, stale revision or denial yields the same `PermissionError`.
+
+## Read a proposal
+
+- Supply ordered lists of immutable `Page` observations to `ScanBatch(fronts, backs, authorize=callback)`. Supply opaque synthetic identifiers for `source` and `revision`, the physical page `number` starting at one and a nonnegative integer `first_seen` from the original intake. Never put filenames or document text in these fields.
+- Input IDs count observed pages from one, first the fronts and then the backs in the order received. Use `None` to mark a known missing side. An empty back pass means single-sided input. Otherwise the proposal reverses the second pass before interleaving. Set `reverse_backs=False` for an already ordered back pass.
+- Inspect `order` for proposed IDs and gaps. With fronts 1, 3, 5 and backs 6, 4, 2, the proposed input IDs are 1, 6, 2, 5, 3, 4. These refer to physical pages 1 through 6 in reading order.
+- Each entry in `issues` gives a reason and a one-based position in the proposal. Missing sides, physical gaps, repeated observations, conflicting source revisions and repeated fingerprints require review. Optional ascending scanner sequence numbers serve as hints within a pass. A discontinuity signals uncertainty. A shorter pass alone cannot identify where a page was lost. Mark known gaps explicitly.
+- The caller supplies orientation and quality hints. A nonzero clockwise rotation, blank side, foreign sheet or uncertain recognition also requires review. A blank side is still an observed page. Scanner hints and document contents cannot authorize an assignment.
+
+## Correct a group
+
+`assign(letters, *, rotations=None, exclude=(), resolved=False)` accepts a complete mapping of opaque letter IDs to ordered input ID lists. Use keyword arguments for rotations, exclusions and resolution. Include every observation exactly once, either in one letter or in the exclusion list. Repeated copies of the same physical page or competing revisions of one source cannot both be assigned. Keep unresolved material at intake. Set `resolved=True` only after an operator has reviewed every warning and exclusion. This decision never fills gaps or deletes an original.
+
+Reorder the lists, split a group or move a page between letters by submitting a new complete partition. Supply absolute clockwise corrections of 0, 90, 180 or 270 degrees by input ID. Omitted corrections retain their previous value. `undo()` restores the preceding partition and orientation. Both operations return a fresh batch revision. Original observations, exclusions and earlier assignments remain in memory. This pilot provides no persistent history.
+
+## Reader and processing checks
+
+Call `view(actor, letter, revision, action)` for `preview`, `search` or `ocr`. The result contains only logical page numbers starting at one and current rotations. Use a fresh view for each output, including an open preview or cached search hit. Invalidate the previous display on a correction or denial. Previously delivered information cannot be recalled.
+
+An OCR view starts one pending request per actor, letter and revision. Serialize work for each such key. Call `complete_ocr(actor, letter, revision)` when processing finishes. An attempted completion consumes the request even if rights have been revoked. A later retry needs a new authorized request. Corrections and undo discard all pending requests. Completion accepts no text and never changes page assignments.
+
+Run the synthetic checks from the repository root with Python 3.10 or later using [the test setup](../CONTRIBUTING.md#check-the-pilot). Select the file with `python -B -m unittest discover -s tests -p test_scans.py` after adding `src` to the Python import path.

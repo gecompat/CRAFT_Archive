@@ -1,0 +1,158 @@
+"""Reconcile explicit local assignments against live whole-file permissions."""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+from threading import Lock
+from typing import Callable
+
+from .transfer import CopyPlan, CopyResult, execute_copy, inspect_source, plan_copy
+
+
+class IntakeError(ValueError):
+    """Resolve the assignment or obtain a new review before continuing."""
+
+
+class Pending(IntakeError):
+    """The expected complete file has not been confirmed."""
+
+
+@dataclass(frozen=True)
+class Assignment:
+    """Trusted application input. The rule and revision are versioned independently."""
+
+    key: str
+    source: Path
+    rule: str
+    revision: str | None
+    mode: str = field(default="once", kw_only=True)
+    action: str = field(default="inspect", kw_only=True)
+    targets: tuple[Path, ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self):
+        if (not all(isinstance(s, str) and s.strip() for s in (self.key, self.rule))
+                or self.mode not in ("once", "watched") or self.action not in ("inspect", "copy")):
+            raise IntakeError("Select one source, a versioned rule and a supported action.")
+        if self.revision is not None and not (
+                isinstance(self.revision, str) and re.fullmatch("[0-9a-f]{64}", self.revision)):
+            raise IntakeError("Confirm the full source revision.")
+        if type(self.targets) is not tuple or len(self.targets) != int(self.action == "copy"):
+            raise IntakeError("Resolve the destination before assigning a copy.")
+        for path in (self.source, *self.targets):
+            if (not isinstance(path, Path) or not path.is_absolute()
+                    or ".." in path.parts or path.anchor.startswith("\\\\")):
+                raise IntakeError("Choose an absolute local path.")
+
+    def matches(self, other):
+        # Windows Path equality can ignore a spelling change.
+        return (type(other) is Assignment and self == other and str(self.source) == str(other.source)
+                and tuple(map(str, self.targets)) == tuple(map(str, other.targets)))
+
+
+@dataclass(frozen=True)
+class Receipt:
+    assignment: Assignment
+    source_stamp: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Preview:
+    receipt: Receipt
+    transfer: CopyPlan
+
+
+class Intake:
+    """A trusted caller owns the rule registry, identity and current access decisions."""
+
+    def __init__(self, current: Callable[[str], Assignment | None],
+                 authorize: Callable[[str, Assignment, str], bool]):
+        self._current = current
+        self._authorize = authorize
+        self._receipts = {}
+        self._previews = {}
+        self._lock = Lock()
+
+    def _lookup(self, key):
+        try:
+            item = self._current(key)
+        except Exception:
+            raise PermissionError("Assignment unavailable.") from None
+        if type(item) is not Assignment or item.key != key:
+            raise PermissionError("Assignment unavailable.")
+        return item
+
+    def _check(self, actor, item, *, copy=False):
+        if (not isinstance(actor, str) or not actor.strip()
+                or (copy and item.action != "copy")):
+            raise PermissionError("Unavailable.")
+        if not item.matches(self._lookup(item.key)):
+            raise IntakeError("Assignment changed. Review the current rule.")
+        try:
+            allowed = self._authorize(actor, item, "inspect") is True
+            if allowed and copy:
+                allowed = self._authorize(actor, item, "copy") is True
+        except Exception:
+            allowed = False
+        if not allowed or not item.matches(self._lookup(item.key)):
+            raise PermissionError("Unavailable.")
+        return True
+
+    def observe(self, actor: str, key: str) -> Receipt | None:
+        """Process a single explicit submission or event. A duplicate returns None."""
+        return self._inspect(actor, key, watched=False)
+
+    def reconcile(self, actor: str, key: str) -> Receipt | None:
+        """Poll only a named watched assignment, including after a missed event."""
+        return self._inspect(actor, key, watched=True)
+
+    def _inspect(self, actor, key, *, watched):
+        item = self._lookup(key)
+        self._check(actor, item)
+        if watched and item.mode != "watched":
+            raise IntakeError("Only watched assignments can be polled.")
+        if item.revision is None:
+            raise Pending("Await the producer's completion confirmation.")
+        revision, stamp = inspect_source(item.source, authorize=lambda: self._check(actor, item))
+        if revision != item.revision:
+            raise Pending("The input does not match the confirmed revision.")
+        self._check(actor, item)
+        with self._lock:
+            identity = actor, key
+            prior = self._receipts.get(identity)
+            if prior and item.matches(prior.assignment) and prior.source_stamp == stamp:
+                return None
+            self._previews.pop(identity, None)
+            self._receipts[identity] = receipt = Receipt(item, stamp)
+            return receipt
+
+    def _guard(self, actor, receipt, preview=None):
+        item = receipt.assignment
+        self._check(actor, item, copy=True)
+        with self._lock:
+            identity = actor, item.key
+            if self._receipts.get(identity) is not receipt:
+                raise PermissionError("Review this input first.")
+            if preview is not None and (self._previews.get(identity) is not preview
+                                        or preview.transfer.revision != item.revision
+                                        or preview.transfer.source_stamp != receipt.source_stamp):
+                raise IntakeError("Review the copy again.")
+        return True
+
+    def prepare(self, actor: str, receipt: Receipt, journal_dir: Path) -> Preview:
+        """Review one whole-file copy. A new review replaces the previous preview."""
+        self._guard(actor, receipt)
+        item = receipt.assignment
+        transfer = plan_copy(item.source, item.targets[0], journal_dir,
+                             authorize=lambda: self._guard(actor, receipt))
+        if transfer.revision != item.revision or transfer.source_stamp != receipt.source_stamp:
+            raise IntakeError("Source changed. Inspect the current file again.")
+        self._guard(actor, receipt)
+        preview = Preview(receipt, transfer)
+        with self._lock:
+            self._previews[actor, item.key] = preview
+        return preview
+
+    def execute(self, actor: str, preview: Preview) -> CopyResult:
+        self._guard(actor, preview.receipt, preview)
+        return execute_copy(preview.transfer,
+                            authorize=lambda: self._guard(actor, preview.receipt, preview))

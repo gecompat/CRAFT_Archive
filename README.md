@@ -1,18 +1,25 @@
 # CRAFT Archive
 
-CRAFT Archive is a planned optional module for people organizing documents and media. It is intended to help a person review incoming files and decide where the originals belong.
+CRAFT Archive is an optional module for reviewing incoming documents. This local Python pilot lets you put pages in order, keep two letters in the same scan separate and copy an explicitly assigned file to a new destination. The source stays in place.
 
-**Current status — design only.** This repository contains documentation. It cannot scan a folder, copy a file or change an archive. There is nothing to install yet.
+## Try the pilot
 
-## Walk through a proposed filing decision
+Use Python 3.10 or later on Windows or Linux with a private temporary directory on a local filesystem that supports hard links. From the repository root, enter the source directory and run the [synthetic example](docs/PILOT.md).
 
-Suppose a scanner delivers two pages of a fictional invoice and an unrelated photo. Which files should move together?
+```sh
+cd src
+python -B -m craft_archive.demo
+```
 
-- Select only the two invoice pages and check their order. Leave the photo alone.
-- Review the proposed destination. A similar filename deserves a comparison before any change.
-- Keep the originals until the copy has been checked and a separate decision allows removal.
+Use `python3` if that is the Python command on your system. The example creates temporary fictional inputs, prints a JSON report and cleans up its own files. It needs no database, scanner, network service or Knowledgebase installation.
 
-This is a design example. To try finding text on a scanned page today, use the [CRAFT workshop example](https://github.com/gecompat/CRAFT#start-with-one-question). That demonstration uses generated PDFs and leaves your archive alone.
+## What the pilot checks
+
+- **Which pages belong together?** Review scan order and correct a logical split. A revised assignment invalidates earlier views. Permission to see one letter does not grant permission to copy the entire file.
+- **Is the input complete?** A trusted caller supplies the expected revision, the assignment and current access decisions. A partial input, a conflicting destination or a revoked grant stops the operation.
+- **Did the copy finish?** The transfer checks file identity and content. After an interruption, reconcile the local journal and the destination before retrying. Never infer success from a matching filename.
+
+Use only synthetic data. This pilot works with supplied page metadata. Physical scanning, OCR, password-protected storage and automatic removal of source files are outside its scope.
 
 ## Help shape the module
 

@@ -1,6 +1,6 @@
 # Reporting a security concern
 
-The repository contains design documents only. Report sensitive material or an unsafe filing instruction privately. Do not reproduce an issue on real files.
+The pilot is intended for isolated synthetic exercises. Report sensitive material or an unsafe filing instruction privately. Do not reproduce an issue on real files.
 
 ## Reach a maintainer
 

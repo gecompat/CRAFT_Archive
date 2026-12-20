@@ -1,8 +1,27 @@
 # Contributing to CRAFT Archive
 
-This is a documentation project at present. Start with the [filing example](README.md#walk-through-a-proposed-filing-decision). Describe a fictional set of files, what may be read or changed and what should stay untouched.
+Start with the [local example](README.md#try-the-pilot). Describe a fictional set of files, what may be read or changed and what should stay untouched.
 
-Include at least one decision that needs human confirmation, such as a destination conflict. Check the example without scanning a live directory. There is no software build or test suite here yet.
+Include at least one decision that needs human confirmation, such as a destination conflict. Check the example without scanning a live directory.
+
+## Check the pilot
+
+From the repository root, use Python 3.10 or later on a private local filesystem with hard links. The tests use the standard library. Run them on Windows and Linux.
+
+PowerShell:
+
+```powershell
+$env:PYTHONPATH = "src"
+python -B -m unittest discover -s tests
+```
+
+Linux:
+
+```sh
+PYTHONPATH=src python3 -B -m unittest discover -s tests
+```
+
+For packaging, use a disposable checkout and an isolated Python environment. Run `python -m pip wheel --no-deps .` and install the resulting wheel in a fresh environment. Run `python -B -m craft_archive.demo` outside the checkout with no source path override. Check the [pilot guide](docs/PILOT.md) for the expected result.
 
 ## Propose a change
 
