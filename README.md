@@ -16,4 +16,6 @@ This is a design example. To try finding text on a scanned page today, use the [
 
 ## Help shape the module
 
-Read the [contribution and technical guidelines](AGENTS.md). Describe a fictional filing decision with the expected destination and one case where the operation must stop. Do not post personal scans, actual folder names or file listings.
+Describe a fictional filing decision with the expected destination and one case where the operation must stop. Do not post personal scans, actual folder names or file listings.
+
+[Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
