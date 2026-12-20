@@ -28,8 +28,8 @@ class IntakeTests(unittest.TestCase):
         self.item = Assignment("scan", self.source, "first", sha256(self.content).hexdigest())
         self.registry = {}
         self.grants = set()
-        self.intake = Intake(self.registry.get, lambda actor, assignment, action:
-                             (actor, assignment.key, action) in self.grants)
+        self.intake = Intake(self.registry.get, lambda actor, assignment, actions:
+                             all((actor, assignment.key, a) in self.grants for a in actions))
 
     def assign(self, **kw):
         self.item = replace(self.item, **kw)
@@ -187,17 +187,17 @@ class IntakeTests(unittest.TestCase):
         self.assign(action="copy", targets=(self.target,))
         checks = []
 
-        def authorize(actor, item, action):
-            if action == "copy" and list(self.journal.glob("*.json")):
-                checks.append(action)
+        def current(key):
+            if list(self.journal.glob("*.json")):
+                checks.append(key)
                 self.assign(rule="superseded")
-            return True
+            return self.registry[key]
 
-        intake = Intake(self.registry.get, authorize)
+        intake = Intake(current, lambda *_: True)
         receipt = intake.observe("operator", "scan")
         preview = intake.prepare("operator", receipt, self.journal)
         with self.assertRaises(PermissionError):
             intake.execute("operator", preview)
-        self.assertEqual(checks, ["copy"])
+        self.assertEqual(checks, ["scan"])
         self.assertFalse(self.target.exists())
         self.assertEqual(self.source.read_bytes(), self.content)

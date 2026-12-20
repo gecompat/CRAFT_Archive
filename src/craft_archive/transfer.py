@@ -173,8 +173,8 @@ def _operation(source, destination, journal, stamp, parents, revision):
     return _key([_name(source), _name(destination), _name(journal), stamp, parents, revision])
 
 
-def _guard(plan, authorize, *, content=False):
-    _allow(authorize)
+def _guard(plan, integrity, *, content=False):
+    _allow(integrity)
     for path in (plan.source, plan.destination, plan.journal_dir):
         _safe_path(path)
     _require(plan.operation_id == _operation(plan.source, plan.destination, plan.journal_dir,
@@ -244,8 +244,8 @@ def _lock(plan):
         yield
 
 
-def _save(plan, previous, phase, stamp, authorize):
-    _guard(plan, authorize)
+def _save(plan, previous, phase, stamp, integrity):
+    _guard(plan, integrity)
     _require(_record(plan) == previous)
     data = {"operation": plan.operation_id, "phase": phase, "stamp": list(stamp),
             "nonce": previous["nonce"] if previous else uuid4().hex}
@@ -258,7 +258,7 @@ def _save(plan, previous, phase, stamp, authorize):
             raw = json.dumps(data).encode("ascii")
             _require(stream.write(raw) == len(raw))
             os.fsync(stream.fileno())
-        _guard(plan, authorize)
+        _guard(plan, integrity)
         _require(_single(scratch)[:2] == owner and _record(plan) == previous)
         # Replacement applies only to our private metadata under the worker lock.
         os.replace(scratch, path)
@@ -290,15 +290,17 @@ def _published(plan, record):
     return target
 
 
-def inspect_source(path: Path, *, authorize: Callable[[], bool]) -> tuple[str, tuple[int, ...]]:
+def inspect_source(path: Path, *, authorize: Callable[[], bool],
+                   integrity: Callable[[], bool] = lambda: True) -> tuple[str, tuple[int, ...]]:
     """Return the digest and matching file stamp from the same authorized read."""
     with _errors():
         _allow(authorize)
+        _allow(integrity)
         _safe_path(path)
         parent = _directory(path.parent)
         stamp = _single(path)
         revision = _digest(path, stamp)
-        _allow(authorize)
+        _allow(integrity)
         _require(_directory(path.parent) == parent and _single(path) == stamp)
         return revision, stamp
 
@@ -309,10 +311,11 @@ def revision_of(path: Path, *, authorize: Callable[[], bool]) -> str:
 
 
 def plan_copy(source: Path, destination: Path, journal_dir: Path, *,
-              authorize: Callable[[], bool]) -> CopyPlan:
+              authorize: Callable[[], bool], integrity: Callable[[], bool] = lambda: True) -> CopyPlan:
     """Simulate a single copy without creating files or reserving names."""
     with _errors():
         _allow(authorize)
+        _allow(integrity)
         for path in (source, destination, journal_dir):
             _safe_path(path)
         _require(_name(source) != _name(destination), "Choose a separate destination.")
@@ -321,20 +324,20 @@ def plan_copy(source: Path, destination: Path, journal_dir: Path, *,
         revision = _digest(source, stamp)
         operation = _operation(source, destination, journal_dir, stamp, parents, revision)
         plan = CopyPlan(source, destination, journal_dir, revision, stamp[2], operation, stamp, parents)
-        _guard(plan, authorize)
+        _guard(plan, integrity)
         record = _record(plan)
         if _entry(destination) is not None:
             _published(plan, record)
         elif record:
             _require(record["phase"] not in ("published", "complete"),
                      "Previously published destination missing. Review before retrying.")
-        _guard(plan, authorize)
+        _guard(plan, integrity)
         return plan
 
 
-def _copy_bytes(plan, stage, stamp, authorize):
+def _copy_bytes(plan, stage, stamp, integrity):
     """Resume only the identified staging file and only after checking its prefix."""
-    _guard(plan, authorize)
+    _guard(plan, integrity)
     current = _single(stage)
     _require(current[:2] == tuple(stamp[:2]) and current[2] <= plan.size)
     with _open(plan.source, "rb") as source, _open(stage, "r+b") as output:
@@ -346,7 +349,7 @@ def _copy_bytes(plan, stage, stamp, authorize):
             _require(len(prefix) == size and source.read(size) == prefix)
             remaining -= size
         while block := source.read(_CHUNK):
-            _guard(plan, authorize)
+            _guard(plan, integrity)
             _require(_descriptor(source) == plan._source_stamp)
             before = _descriptor(output)
             _require(before[:2] == current[:2] and before[2] == output.tell()
@@ -354,53 +357,53 @@ def _copy_bytes(plan, stage, stamp, authorize):
             _require(output.write(block) == len(block), "Incomplete write. Check available space.")
         os.fsync(output.fileno())
     _sync(stage.parent)
-    _guard(plan, authorize, content=True)
+    _guard(plan, integrity, content=True)
     ready = _single(stage)
     _require(ready[:2] == current[:2] and _digest(stage, ready) == plan.revision)
     return ready
 
 
-def _prepare(plan, record, authorize):
+def _prepare(plan, record, integrity):
     if not record:
-        record = _save(plan, None, "reserved", (), authorize)
+        record = _save(plan, None, "reserved", (), integrity)
     stage = _stage(plan, record)
     if record["phase"] == "reserved":
-        _guard(plan, authorize)
+        _guard(plan, integrity)
         _require(_entry(plan.destination) is None and _entry(stage) is None,
                  "Unexpected staging file or destination. Inspect ownership.")
         with _open(stage, "xb") as output:
             stamp = _descriptor(output)
         _sync(stage.parent)
         _require(_single(stage)[:2] == stamp[:2])
-        record = _save(plan, record, "copying", stamp, authorize)
+        record = _save(plan, record, "copying", stamp, integrity)
     if record["phase"] == "copying":
-        stamp = _copy_bytes(plan, stage, record["stamp"], authorize)
-        record = _save(plan, record, "prepared", stamp, authorize)
+        stamp = _copy_bytes(plan, stage, record["stamp"], integrity)
+        record = _save(plan, record, "prepared", stamp, integrity)
     _require(record["phase"] == "prepared", "Published destination missing. Review its history.")
     return record
 
 
-def _publish(plan, record, authorize):
+def _publish(plan, record, integrity):
     stage = _stage(plan, record)
-    _guard(plan, authorize, content=True)
+    _guard(plan, integrity, content=True)
     _require(_record(plan) == record and _entry(plan.destination) is None,
              "Destination conflict. Preserve both files.")
     stamp = _single(stage)
     _require(stamp == tuple(record["stamp"]) and _digest(stage, stamp) == plan.revision)
-    _guard(plan, authorize)
+    _guard(plan, integrity)
     _require(_single(stage) == stamp and _entry(plan.destination) is None)
     # Atomic create-if-absent. Never fall back to replacement or a direct write.
     os.link(stage, plan.destination)
     _sync(plan.destination.parent)
 
 
-def _finish(plan, record, authorize):
-    _guard(plan, authorize, content=True)
+def _finish(plan, record, integrity):
+    _guard(plan, integrity, content=True)
     stamp = _published(plan, record)
     if record["phase"] == "prepared":
-        record = _save(plan, record, "published", stamp, authorize)
+        record = _save(plan, record, "published", stamp, integrity)
     if record["phase"] == "published":
-        _guard(plan, authorize)
+        _guard(plan, integrity)
         stage = _stage(plan, record)
         stamp = _published(plan, record)
         if stamp[-1] == 2:
@@ -408,25 +411,27 @@ def _finish(plan, record, authorize):
             stage.unlink()  # Only the second, temporary name of our verified copy.
             _sync(stage.parent)
         stamp = _published(plan, record)
-        record = _save(plan, record, "complete", stamp, authorize)
-    _guard(plan, authorize, content=True)
+        record = _save(plan, record, "complete", stamp, integrity)
+    _guard(plan, integrity, content=True)
     _require(_record(plan) == record)
     final = _published(plan, record)
-    _guard(plan, authorize)
+    _guard(plan, integrity)
     _require(_single(plan.destination) == final and _record(plan) == record)
 
 
-def execute_copy(plan: CopyPlan, *, authorize: Callable[[], bool]) -> CopyResult:
+def execute_copy(plan: CopyPlan, *, authorize: Callable[[], bool],
+                 integrity: Callable[[], bool] = lambda: True) -> CopyResult:
     """Execute or reconcile under a per-destination local worker lock."""
     with _errors():
-        _guard(plan, authorize, content=True)
+        _allow(authorize)
+        _guard(plan, integrity, content=True)
         with _lock(plan):
-            _guard(plan, authorize, content=True)
+            _guard(plan, integrity, content=True)
             record = _record(plan)
             existing = _entry(plan.destination) is not None
             if not existing:
-                record = _prepare(plan, record, authorize)
-                _publish(plan, record, authorize)
-            _finish(plan, record, authorize)
+                record = _prepare(plan, record, integrity)
+                _publish(plan, record, integrity)
+            _finish(plan, record, integrity)
             return CopyResult(plan.destination, plan.revision, plan.size, plan.operation_id,
                               "confirmed" if existing else "copied")

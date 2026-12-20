@@ -35,8 +35,22 @@ class TransferTests(unittest.TestCase):
     def plan(self, authorize=allowed):
         return t.plan_copy(self.source, self.target, self.journal, authorize=authorize)
 
-    def execute(self, plan, authorize=allowed):
-        return t.execute_copy(plan, authorize=authorize)
+    def execute(self, plan, authorize=allowed, *, integrity=allowed):
+        return t.execute_copy(plan, authorize=authorize, integrity=integrity)
+
+    def test_exactly_one_decision_per_inspection_plan_execution_and_retry(self):
+        decisions = []
+
+        def authorize():
+            decisions.append(True)
+            return len(decisions) <= 3
+
+        t.inspect_source(self.source, authorize=authorize)
+        plan = self.plan(authorize)
+        self.assertEqual(self.execute(plan, authorize).status, "copied")
+        self.assertRaises(PermissionError, self.execute, plan, authorize)
+        self.assertEqual(len(decisions), 4)
+        self.assertEqual(self.target.read_bytes(), self.content)
 
     def test_preview_commit_and_second_worker_confirmation(self):
         before = set(self.area.rglob("*"))
@@ -122,7 +136,7 @@ class TransferTests(unittest.TestCase):
                            for path in self.journal.glob("*.json"))
 
         with self.assertRaises(PermissionError):
-            self.execute(plan, still_allowed)
+            self.execute(plan, integrity=still_allowed)
         self.assertFalse(self.target.exists())
         with self.assertRaises(PermissionError):
             self.execute(plan, lambda: False)
@@ -138,7 +152,7 @@ class TransferTests(unittest.TestCase):
             self.execute(plan)
         self.assertFalse(self.target.exists())
 
-    def test_denial_during_final_checksum_prevents_publication(self):
+    def test_cancellation_during_final_checksum_prevents_publication(self):
         digest = t._digest
         denied = Event()
         plan = self.plan()
@@ -150,12 +164,12 @@ class TransferTests(unittest.TestCase):
             return value
 
         with patch.object(t, "_digest", verify), self.assertRaises(PermissionError):
-            self.execute(plan, lambda: not denied.is_set())
+            self.execute(plan, integrity=lambda: not denied.is_set())
         self.assertTrue(denied.is_set())
         self.assertFalse(self.target.exists())
         self.assertEqual(self.source.read_bytes(), self.content)
 
-    def test_denial_during_last_confirmation_withholds_result(self):
+    def test_cancellation_during_last_confirmation_withholds_result(self):
         digest = t._digest
         denied = Event()
         plan = self.plan()
@@ -167,7 +181,7 @@ class TransferTests(unittest.TestCase):
             return value
 
         with patch.object(t, "_digest", verify), self.assertRaises(PermissionError):
-            self.execute(plan, lambda: not denied.is_set())
+            self.execute(plan, integrity=lambda: not denied.is_set())
         self.assertTrue(denied.is_set())
         self.assertEqual(self.execute(self.plan()).status, "confirmed")
 
@@ -241,7 +255,7 @@ class TransferTests(unittest.TestCase):
             return True
 
         with patch.object(t, "_CHUNK", 4), self.assertRaises(t.CopyError):
-            self.execute(plan, changed)
+            self.execute(plan, integrity=changed)
         with self.assertRaises(t.CopyError):
             self.plan()
         self.assertEqual(self.source.read_bytes(), b"foreign")

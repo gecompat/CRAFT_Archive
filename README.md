@@ -11,12 +11,12 @@ cd src
 python -B -m craft_archive.demo
 ```
 
-Use `python3` if that is the Python command on your system. The example creates temporary fictional inputs, prints a JSON report and cleans up its own files. It needs no database, scanner, network service or Knowledgebase installation.
+Use `python3` if that is the Python command on your system. The example creates temporary fictional inputs, prints a JSON report and cleans up its own files. It uses Python's built-in SQLite support in memory and needs no separate database service, scanner or Knowledgebase installation.
 
 ## What the pilot checks
 
-- **Which pages belong together?** Review scan order and correct a logical split. A revised assignment invalidates earlier views. Permission to see one letter does not grant permission to copy the entire file.
-- **Is the input complete?** A trusted caller supplies the expected revision, the assignment and current access decisions. A partial input, a conflicting destination or a revoked grant stops the operation.
+- **Which pages belong together?** Review scan order and correct a logical split. Each request keeps its original page boundaries. A new preview must use the current assignment. Copying a shared original requires permission for every page.
+- **Is the input complete?** A trusted caller supplies the expected revision and assignment. A partial input or conflicting destination stops the operation. Changes to permissions apply from the next request, including a retry.
 - **Did the copy finish?** The transfer checks file identity and content. After an interruption, reconcile the local journal and the destination before retrying. Never infer success from a matching filename.
 
 Use only synthetic data. This pilot works with supplied page metadata. Physical scanning, OCR, password-protected storage and automatic removal of source files are outside its scope.

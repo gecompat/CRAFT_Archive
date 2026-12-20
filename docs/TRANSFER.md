@@ -26,6 +26,14 @@ metadata extraction, page transformation, move or source cleanup is included.
   authority. Only the literal Boolean `True` permits an action. A filename,
   document instruction or previous approval cannot substitute for this check.
 
+Each call to `inspect_source`, `plan_copy` or `execute_copy` resolves authorization
+once at entry. Later grants and revocations affect the next request. Pass a
+separate zero-argument `integrity` callback for mutable assignments or
+cancellation. It must keep returning exactly `True` while the same physical
+assignment remains valid. The worker checks it throughout the operation,
+including before publication and confirmation. Keep permission lookups out
+of this callback. The [intake example](PILOT.md) binds both checks.
+
 ## Review and execute
 
 In the calling application, obtain the three paths and callback from the
@@ -74,8 +82,8 @@ blindly or delete another worker's lock file.
    no original bytes. Preserve the journal even after success.
 2. With current permission, repeat planning with the same paths and journal.
    Compare the returned operation ID with the approved plan. Resume only
-   that operation. Execution acquires a per-destination operating system
-   lock and checks live permissions again.
+   that operation. Execution starts a new decision and acquires
+   a per-destination operating system lock.
 3. During `copying`, the worker checks the identified partial file against
    the source prefix before appending. During `prepared`, it verifies the
    completed staging file and publishes through an atomic hard link that

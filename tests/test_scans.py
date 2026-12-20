@@ -116,8 +116,9 @@ class AccessTests(unittest.TestCase):
     def test_one_letter_in_shared_source_does_not_expose_the_rest(self):
         for action in ("preview", "search", "ocr"):
             self.grants.add((*self.reader, action))
+            count = len(self.calls)
             self.assertEqual(self.scan.view(*self.reader, action), ({"page": 1, "rotation": 0},))
-            self.assertEqual(self.calls[-2:], [(*self.reader, action)] * 2)
+            self.assertEqual(self.calls[count:], [(*self.reader, action)])
             for letter in ("private", "missing"):
                 with self.assertRaises(PermissionError) as error:
                     self.scan.view("reader", letter, self.rev, action)
@@ -171,21 +172,22 @@ class AccessTests(unittest.TestCase):
         self.assertIsNone(self.scan.complete_ocr(*self.reader))
         self.assertRaises(PermissionError, self.scan.complete_ocr, *self.reader)
 
-    def test_reassignment_during_last_authorization_blocks_completion(self):
+    def test_reassignment_during_admission_blocks_completion(self):
         grant = (*self.reader, "ocr")
         self.grants.add(grant)
         self.scan.view(*grant)
 
         def correct():
-            if len(self.calls) == 4:
+            if len(self.calls) == 2:
                 self.scan.assign({"shared": [1], "private": [2, 3]})
 
         self.change = correct
         self.assertRaises(PermissionError, self.scan.complete_ocr, *self.reader)
         self.assertEqual(self.scan.revision, 2)
 
-    def test_revocation_at_output_and_authority_failure(self):
+    def test_revocation_before_new_request_and_authority_failure(self):
         self.grants.add((*self.reader, "preview"))
+        self.assertTrue(self.scan.view(*self.reader))
 
         def revoke():
             if len(self.calls) == 2:
@@ -193,5 +195,6 @@ class AccessTests(unittest.TestCase):
 
         self.change = revoke
         self.assertRaises(PermissionError, self.scan.view, *self.reader)
+        self.grants.add((*self.reader, "preview"))
         self.change = lambda: 1 / 0
         self.assertRaises(PermissionError, self.scan.view, *self.reader)

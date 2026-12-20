@@ -1,4 +1,4 @@
-"""Reconcile explicit local assignments against live whole-file permissions."""
+"""Admit one request at a time and keep checking the physical assignment."""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,7 +65,7 @@ class Intake:
     """A trusted caller owns the rule registry, identity and current access decisions."""
 
     def __init__(self, current: Callable[[str], Assignment | None],
-                 authorize: Callable[[str, Assignment, str], bool]):
+                 authorize: Callable[[str, Assignment, tuple[str, ...]], bool]):
         self._current = current
         self._authorize = authorize
         self._receipts = {}
@@ -88,9 +88,8 @@ class Intake:
         if not item.matches(self._lookup(item.key)):
             raise IntakeError("Assignment changed. Review the current rule.")
         try:
-            allowed = self._authorize(actor, item, "inspect") is True
-            if allowed and copy:
-                allowed = self._authorize(actor, item, "copy") is True
+            required = ("inspect", "copy") if copy else ("inspect",)
+            allowed = self._authorize(actor, item, required) is True
         except Exception:
             allowed = False
         if not allowed or not item.matches(self._lookup(item.key)):
@@ -107,15 +106,17 @@ class Intake:
 
     def _inspect(self, actor, key, *, watched):
         item = self._lookup(key)
-        self._check(actor, item)
+        admitted = self._check(actor, item)
         if watched and item.mode != "watched":
             raise IntakeError("Only watched assignments can be polled.")
         if item.revision is None:
             raise Pending("Await the producer's completion confirmation.")
-        revision, stamp = inspect_source(item.source, authorize=lambda: self._check(actor, item))
+        revision, stamp = inspect_source(item.source, authorize=lambda: admitted,
+                                         integrity=lambda: item.matches(self._lookup(key)))
         if revision != item.revision:
             raise Pending("The input does not match the confirmed revision.")
-        self._check(actor, item)
+        if not item.matches(self._lookup(key)):
+            raise IntakeError("Assignment changed.")
         with self._lock:
             identity = actor, key
             prior = self._receipts.get(identity)
@@ -127,7 +128,8 @@ class Intake:
 
     def _guard(self, actor, receipt, preview=None):
         item = receipt.assignment
-        self._check(actor, item, copy=True)
+        if not item.matches(self._lookup(item.key)):
+            raise IntakeError("Assignment changed.")
         with self._lock:
             identity = actor, item.key
             if self._receipts.get(identity) is not receipt:
@@ -140,10 +142,11 @@ class Intake:
 
     def prepare(self, actor: str, receipt: Receipt, journal_dir: Path) -> Preview:
         """Review one whole-file copy. A new review replaces the previous preview."""
-        self._guard(actor, receipt)
         item = receipt.assignment
+        admitted = self._check(actor, item, copy=True)
+        self._guard(actor, receipt)
         transfer = plan_copy(item.source, item.targets[0], journal_dir,
-                             authorize=lambda: self._guard(actor, receipt))
+                             authorize=lambda: admitted, integrity=lambda: self._guard(actor, receipt))
         if transfer.revision != item.revision or transfer.source_stamp != receipt.source_stamp:
             raise IntakeError("Source changed. Inspect the current file again.")
         self._guard(actor, receipt)
@@ -153,6 +156,7 @@ class Intake:
         return preview
 
     def execute(self, actor: str, preview: Preview) -> CopyResult:
+        admitted = self._check(actor, preview.receipt.assignment, copy=True)
         self._guard(actor, preview.receipt, preview)
-        return execute_copy(preview.transfer,
-                            authorize=lambda: self._guard(actor, preview.receipt, preview))
+        return execute_copy(preview.transfer, authorize=lambda: admitted,
+                            integrity=lambda: self._guard(actor, preview.receipt, preview))

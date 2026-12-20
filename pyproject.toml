@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "craft-archive"
-version = "0.1.0.dev0"
+version = "0.1.0.dev1"
 description = "Local pilot for reviewing scan batches and copying explicitly assigned files"
 requires-python = ">=3.10"
 license = "Apache-2.0"

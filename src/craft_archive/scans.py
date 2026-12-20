@@ -3,6 +3,9 @@
 from dataclasses import dataclass
 import re
 from threading import Lock
+from uuid import uuid4
+
+from .permissions import Permissions, _marker
 
 
 def _identifier(value):
@@ -123,6 +126,7 @@ class ScanBatch:
             self._order = tuple(odd)
         self._issues = tuple(_review(pages, self._order, warnings))
         self._authorize = authorize
+        self._identity = uuid4().hex
         self._lock = Lock()
         self._pending = set()
         self._ids = tuple(range(1, len(pages) + 1))
@@ -193,11 +197,32 @@ class ScanBatch:
             self._pending.clear()
             return self.revision
 
+    def _subject(self, letter, revision):
+        with self._lock:
+            if not _identifier(letter) or not _number(revision) or revision != self.revision:
+                raise PermissionError("Unavailable.")
+            keys = dict(self._history[revision].letters).get(letter)
+            if not keys:
+                raise PermissionError("Unavailable.")
+            return self._marker(letter, revision), len(keys)
+
+    def _marker(self, letter, revision):
+        # The batch identity and append-only revision bind order, rotations and origins.
+        return _marker("letter", self._identity, revision, letter)
+
     def _allowed(self, actor, letter, revision, action):
         try:
+            if isinstance(self._authorize, Permissions):
+                return self._authorize._allows(actor, self._marker(letter, revision), (action,))
             return self._authorize(actor, letter, revision, action) is True
         except Exception:
             return False
+
+    def _render(self, plan, keys, action):
+        if action == "origins":
+            return tuple(self._pages[key - 1] for key in keys)
+        return tuple({"page": n, "rotation": plan.rotations[key - 1]}
+                     for n, key in enumerate(keys, 1))
 
     def _read(self, actor, letter, revision, action, *, finish=False):
         if (not _identifier(actor) or not _identifier(letter) or not _number(revision)
@@ -210,29 +235,28 @@ class ScanBatch:
                 if job not in self._pending:
                     raise PermissionError("Unavailable.")
                 self._pending.remove(job)
-        if revision != self.revision or not self._allowed(actor, letter, revision, action):
+        # Keep external callbacks outside the lock. The local SQL decision can
+        # run under it, binding the exact partition through the single read.
+        local = isinstance(self._authorize, Permissions)
+        if not local and not self._allowed(actor, letter, revision, action):
             raise PermissionError("Unavailable.")
         with self._lock:
             if revision != self.revision:
                 raise PermissionError("Unavailable.")
             plan = self._history[revision]
             keys = dict(plan.letters).get(letter)
-            if not keys:
+            if not keys or (local and not self._allowed(actor, letter, revision, action)):
                 raise PermissionError("Unavailable.")
-        if action == "origins":
-            result = tuple(self._pages[key - 1] for key in keys)
-        else:
-            result = tuple({"page": n, "rotation": plan.rotations[key - 1]}
-                           for n, key in enumerate(keys, 1))
-        # Never hold the batch lock across an external permissions callback.
-        allowed = self._allowed(actor, letter, revision, action)
+        result = self._render(plan, keys, action)
+        if action != "ocr":
+            return result
+        # A late job cannot publish against a replaced partition.
         with self._lock:
-            if not allowed or revision != self.revision:
+            if revision != self.revision:
                 raise PermissionError("Unavailable.")
             if finish:
                 return None
-            if action == "ocr":
-                self._pending.add(job)
+            self._pending.add(job)
             return result
 
     def view(self, actor, letter, revision, action="preview"):
