@@ -25,4 +25,4 @@ Use only synthetic data. This pilot works with supplied page metadata. Physical 
 
 Describe a fictional filing decision with the expected destination and one case where the operation must stop. Do not post personal scans, actual folder names or file listings.
 
-[Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
+[Project plan](docs/PLAN.md) · [Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
