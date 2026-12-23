@@ -1,6 +1,6 @@
 """Publish approved document outputs and close one physically complete scan batch."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
@@ -46,6 +46,14 @@ class BatchResult:
     placement: archive.Placement | None = None
     reason: str | None = None
     notice: Notice | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
+class _ConfirmedDocument:
+    placement: archive.Placement
+    job: str
+    source: BatchSource
+    physical_pages: tuple[int, ...]
 
 
 class BatchArchive:
@@ -119,10 +127,13 @@ class BatchArchive:
                                 for page in pages))
         return pages, plan
 
-    def _document(self, actor, approval, pages, layout, token):
+    def _selection(self, approval, pages, layout, token):
         keys = dict(layout.letters).get(approval.letter)
         transfer._allow(lambda: keys and approval.layout == token)
-        origins = tuple(pages[key - 1].number for key in keys)
+        return keys, tuple(pages[key - 1].number for key in keys)
+
+    def _document(self, actor, approval, pages, layout, token):
+        keys, origins = self._selection(approval, pages, layout, token)
         transfer._allow(lambda: self._allowed(actor, approval, origins, ("inspect", "copy")))
         if (type(approval.output) is not bytes or not approval.output
                 or hashlib.sha256(approval.output).hexdigest() != approval.revision
@@ -143,6 +154,49 @@ class BatchArchive:
                                  len(approval.output), operation, source.stamp, parents,
                                  approval.output, binding)
 
+    def _placement(self, approval, stamp):
+        return archive.Placement(transfer._key([self._source.key, approval.letter]),
+                                 approval.rule, approval.target, approval.revision, stamp)
+
+    @contextmanager
+    def _confirmed_document(self, actor, approval_id):
+        """Check the existing deposit without publishing or resuming a transfer."""
+        with transfer._errors():
+            approved = self._approval(actor, approval_id, DocumentApproval)
+            pages, layout = self._layout(approved.layout)
+            try:
+                plan = self._document(actor, approved, pages, layout, approved.layout)
+            except _OutputMismatch:
+                raise transfer.CopyError("Approved document output does not match.") from None
+            _, origins = self._selection(approved, pages, layout, approved.layout)
+
+            def current():
+                return self._current(approved.layout)
+
+            # A missing copy record is not a request to create a new destination.
+            transfer._plan_guard(plan, current)
+            record = transfer._record(plan)
+            transfer._require(record and record["phase"] == "complete")
+
+            def verified_stamp():
+                active = self._approval(actor, approval_id, DocumentApproval)
+                transfer._allow(lambda: active == approved and str(active.target) == str(approved.target)
+                                and self._allowed(actor, active, origins, ("inspect", "copy")))
+                target = archive._verified_target(plan, current)
+                transfer._guard(plan, current, content=True)
+                transfer._require(transfer._single(plan.destination) == target)
+                return target
+
+            with transfer._lock(plan):
+                stamp = verified_stamp()
+                evidence = _ConfirmedDocument(self._placement(approved, stamp), plan.operation_id,
+                                              self._source, origins)
+
+                def confirm():
+                    transfer._require(verified_stamp() == stamp)
+
+                yield evidence, confirm
+
     def store(self, actor, approval_id):
         """Publish only the approved letter; never remove the shared input here."""
         started = False
@@ -161,9 +215,7 @@ class BatchArchive:
                     transfer._execute_locked(plan, current)
                     target = archive._verified_target(plan, current)
                     transfer._guard(plan, current, content=True)
-                    placement = archive.Placement(transfer._key([self._source.key, approved.letter]),
-                                                  approved.rule, approved.target, approved.revision, target)
-                    return BatchResult("stored", placement)
+                    return BatchResult("stored", self._placement(approved, target))
         except PermissionError:
             if started:
                 return self._result("store_document", "review", "reconcile_storage",

@@ -10,6 +10,7 @@ import sqlite3
 from uuid import uuid4
 
 from . import archive, reclassify, transfer
+from .batches import BatchArchive
 from .diagnostics import ArchiveUnavailable, DiagnosticBuffer, notice
 
 
@@ -166,22 +167,31 @@ class Catalog:
     def read_diagnostic(self, actor, reference):
         return self._diagnostics.read(actor, reference)
 
-    def _error(self, operation, reason):
-        return CatalogError(notice(operation, reason, self._diagnostics, stage="catalog"))
+    def _error(self, operation, reason, *, stage="catalog"):
+        return CatalogError(notice(operation, reason, self._diagnostics, stage=stage))
 
     @contextmanager
     def _request(self, operation, *, write=False):
+        with self._failures(operation), self._transaction(write=write):
+            yield
+
+    @contextmanager
+    def _transaction(self, *, write):
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield
+
+    @contextmanager
+    def _failures(self, operation, *, unconfirmed="catalog_unconfirmed"):
         try:
-            with self._db:
-                self._db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                yield
+            yield
         except _Unavailable:
             raise ArchiveUnavailable(notice(operation, "unavailable", self._diagnostics,
                                             stage="admission")) from None
         except (_Conflict, sqlite3.IntegrityError):
             raise self._error(operation, "catalog_conflict") from None
         except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, AttributeError):
-            raise self._error(operation, "catalog_unconfirmed") from None
+            raise self._error(operation, unconfirmed) from None
 
     def _allowed(self, actor, actions, items):
         try:
@@ -246,34 +256,64 @@ class Catalog:
     def register(self, actor, placement, *, job, provenance, year, supplier):
         """Register or confirm an approved placement from a trusted archive result."""
         with self._request("register_placement", write=True):
-            if (type(placement) is not archive.Placement or not _identifier(job)
-                    or type(provenance) is not Provenance):
+            item = self._registration(placement, job, provenance, year, supplier)
+            return self._register(actor, item)
+
+    def register_batch_document(self, actor, batch, approval_id, *, year, supplier):
+        """Register only an already completed document under its current approval."""
+        with self._failures("register_batch_document", unconfirmed="handoff_unconfirmed"):
+            if type(batch) is not BatchArchive:
                 raise _Unavailable
-            entry = placement.as_entry(pages=len(provenance.pages), year=year, supplier=supplier)
-            item = Occurrence(entry, job, entry.path.name, provenance)
-            self._admit(actor, ("register",), item)
-            previous = self._fetch(entry.key)
-            if previous is not None and _encode(previous) != _encode(item):
-                # Visibility of a colliding key cannot be inferred by a registrar.
-                if not self._allowed(actor, ("read",), (previous,)):
-                    raise _Unavailable
-                raise _Conflict
-            self._check_collision(actor, item, registration=True)
-            self._verify(entry)
-            groups = self._matching_groups(actor, item)
-            current = self._db.execute("SELECT content FROM occurrences WHERE key=?", (entry.key,)).fetchone()
-            if current:
-                groups.add(current[0])
-            content = min(groups) if groups else uuid4().hex
-            if not groups:
-                self._db.execute("INSERT INTO contents VALUES (?, ?, ?)", (content, entry.revision, entry.stamp[2]))
-            if previous is None:
-                self._db.execute("INSERT INTO occurrences VALUES (?, ?, ?, ?, ?)",
-                                 (entry.key, job, str(entry.path).casefold(), content, _encode(item)))
-            for redundant in groups - {content}:
-                self._db.execute("UPDATE occurrences SET content=? WHERE content=?", (content, redundant))
-                self._db.execute("DELETE FROM contents WHERE id=?", (redundant,))
+            try:
+                with batch._confirmed_document(actor, approval_id) as (proof, confirm):
+                    origin = Provenance(proof.source.key, proof.source.revision, proof.physical_pages)
+                    item = self._registration(proof.placement, proof.job, origin, year, supplier)
+                    with self._transaction(write=True):
+                        entry = self._register(actor, item, reconcile_groups=False)
+                        self._admit(actor, ("register",), item)
+                        confirm()
+                        return entry
+            except PermissionError:
+                raise _Unavailable from None
+            except transfer.CopyError:
+                raise self._error("register_batch_document", "handoff_unverified",
+                                  stage="verify_placement") from None
+
+    @staticmethod
+    def _registration(placement, job, provenance, year, supplier):
+        if (type(placement) is not archive.Placement or not _identifier(job)
+                or type(provenance) is not Provenance):
+            raise _Unavailable
+        entry = placement.as_entry(pages=len(provenance.pages), year=year, supplier=supplier)
+        return Occurrence(entry, job, entry.path.name, provenance)
+
+    def _register(self, actor, item, *, reconcile_groups=True):
+        self._admit(actor, ("register",), item)
+        entry = item.entry
+        previous = self._fetch(entry.key)
+        if previous is not None and _encode(previous) != _encode(item):
+            # Visibility of a colliding key cannot be inferred by a registrar.
+            if not self._allowed(actor, ("read",), (previous,)):
+                raise _Unavailable
+            raise _Conflict
+        self._check_collision(actor, item, registration=True)
+        self._verify(entry)
+        if previous is not None and not reconcile_groups:
             return entry
+        groups = self._matching_groups(actor, item)
+        current = self._db.execute("SELECT content FROM occurrences WHERE key=?", (entry.key,)).fetchone()
+        if current:
+            groups.add(current[0])
+        content = min(groups) if groups else uuid4().hex
+        if not groups:
+            self._db.execute("INSERT INTO contents VALUES (?, ?, ?)", (content, entry.revision, entry.stamp[2]))
+        if previous is None:
+            self._db.execute("INSERT INTO occurrences VALUES (?, ?, ?, ?, ?)",
+                             (entry.key, item.job, str(entry.path).casefold(), content, _encode(item)))
+        for redundant in groups - {content}:
+            self._db.execute("UPDATE occurrences SET content=? WHERE content=?", (content, redundant))
+            self._db.execute("DELETE FROM contents WHERE id=?", (redundant,))
+        return entry
 
     def _matching_groups(self, actor, item):
         rows = self._db.execute("""

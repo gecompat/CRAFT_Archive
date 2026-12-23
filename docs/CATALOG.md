@@ -80,6 +80,37 @@ its location. Page-limited readers use the separate scan review interface.
   original verified receipt. This is a separate transaction from the move.
   Replaying an already applied receipt leaves the entry unchanged.
 
+## Register a confirmed batch document
+
+For a shared scan with its original still available, the trusted application
+can call `catalog.register_batch_document(actor, batch, approval_id, year=...,
+supplier=...)`. Pass the same trusted `BatchArchive` workflow that [stored the
+document](BATCHES.md#review-and-store-individual-documents). The caller supplies
+an approval identifier rather than a placement object or an origin list.
+The workflow loads the current document approval, checks rights to the exact
+pages and target, and verifies the completed transfer record against both
+files. The catalog derives the registration job and original page order
+from that evidence. The registration grant covers the resulting occurrence
+and its classification metadata.
+
+A new request checks rights and the current approved layout again. If a
+restart rebuilds that layout, use a fresh current document approval. When
+the approved document, source and destination are unchanged, the existing
+transfer record supplies the same registration job and exact retry confirms
+the same entry. Register before closing a batch whose original may be
+removed. The general `register` method remains a private adapter contract
+for callers that independently authenticate their placement and provenance.
+
+The handoff only writes the catalog. A failed validation or catalog
+transaction leaves the existing files alone. Resolve the approval, file
+evidence and catalog state before retrying registration. The placement
+workflow and application must protect the paths from conflicting changes
+through the catalog commit.
+
+Use the same [local test setup](../CONTRIBUTING.md#check-the-pilot) with
+`python -B -m unittest discover -s tests -p test_handoff.py` to check original
+page order, unchanged replay and failure without refiling.
+
 ## Compare exact and similar contents
 
 For exact grouping the catalog uses equal recorded digest and byte size to
