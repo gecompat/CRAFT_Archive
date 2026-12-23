@@ -24,6 +24,10 @@ class Diagnostic:
 
 
 _REASONS = {
+    "catalog_conflict": ("verification", "catalog_conflict",
+                         "The catalog change was not confirmed. Verify the approved placement and current reference before retrying."),
+    "catalog_unconfirmed": ("catalog", "unknown",
+                            "The catalog operation could not be confirmed. Reconcile the current catalog and placement before retrying."),
     "unavailable": ("access_or_assignment", "unavailable",
                     "Archive request unavailable. No action was taken. Check the request or contact an operator."),
     "invalid_output": ("approval", "unconfirmed_output",

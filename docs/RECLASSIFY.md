@@ -110,7 +110,8 @@ After a confirmed result, apply the returned `Receipt.entry` to the inventory
 for the same key and revision, conditional on the prior approved entry. Save
 the receipt with the operation ID and apply the update once. Update lookup
 by object key so existing page references still resolve. The pilot returns
-this contract and does not maintain an external catalog or index.
+this contract. The optional [local catalog](CATALOG.md) can apply a confirmed
+receipt as a separate step.
 
 Use `preview_return(forward, receipt, current_entry, current_rule, authorize=can_review_return)`
 to review a return to the original path. This requires the completed forward

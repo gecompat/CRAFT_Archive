@@ -1,0 +1,132 @@
+# Track confirmed archive placements
+
+The local catalog registers only explicitly assigned, confirmed archive
+placements. It preserves a stable document key and page references when a
+verified move changes the file's location. It also lets a trusted operator
+identify identical contents and ask for review of a possible relationship
+between similar documents.
+
+## Try the synthetic exercise
+
+Use Python 3.10 or later on Windows or Linux, with its built-in SQLite support
+and private local storage that supports hard links. From the repository root,
+run the [catalog tests](../tests/test_catalog.py).
+
+PowerShell
+
+```powershell
+$env:PYTHONPATH = "src"
+python -B -m unittest discover -s tests -p test_catalog.py -v
+```
+
+Linux
+
+```sh
+PYTHONPATH=src python3 -B -m unittest discover -s tests -p test_catalog.py -v
+```
+
+The exercise archives a fictional corrected document, registers its
+placement, reclassifies it and applies the verified new location to a
+reopened catalog. A saved page reference then resolves at the new location.
+The exercise also checks a return, a batch placement, isolated readers and
+persistent similarity decisions. All documents and databases are temporary.
+
+## Connect a trusted application
+
+Use `Catalog(database, root, authorize=can_access)` as a context manager.
+The catalog has no server or UI. The calling application owns identity,
+authorization, approved jobs and the physical files. Provide an absolute
+private archive root and a SQLite file in a separate private directory.
+The application must protect the database, sidecars and files with the same
+care as their sources and keep exclusive control of the managed paths while
+validating file evidence and publishing catalog updates. Use one connection
+per worker. The catalog binds an existing database to the same root path
+and directory identity. It refuses an incompatible catalog or unsafe
+location. Operate on local storage under the pilot's [transfer conditions](TRANSFER.md).
+
+The trusted `can_access(actor, actions, occurrences)` callback checks all
+requested actions for the exact occurrences together and returns exactly
+`True` to admit the request. Bind the decision to the current actor, rights,
+assignment, job, revision and location. The catalog does not issue access
+rights. Keep this callback local, consistent and independent of the catalog
+connection. Reads and updates use SQLite transactions. Treat the returned
+paths and metadata as private adapter results, subject to current rights on
+every later request. A whole-occurrence read grant is required to resolve
+its location. Page-limited readers use the separate scan review interface.
+
+- `register(actor, placement, job=..., provenance=..., year=..., supplier=...)`
+  accepts a `Placement` from a confirmed [single-file result](ARCHIVE.md) or
+  [batch document result](BATCHES.md). The application loads the genuine
+  approved receipt and binds it to a stable opaque filing job and the
+  approved source and page references. Never accept a browser-supplied
+  placement as proof. `Provenance(source, revision, pages)` identifies the
+  original source and its revision, with one original position for each
+  stored page in stored order. Registration has its own `register` right,
+  verifies identity and bytes, and confirms an exact retry without creating
+  a second occurrence. Conflicting jobs, names or keys require review.
+- `inventory(actor, keys)` returns only current entries for the supplied
+  keys the caller may `read`. It performs no filesystem discovery.
+  `PageReference(key, revision, page)` is a stable page reference.
+  `resolve(actor, reference)` checks the current `read` right and the exact
+  file before returning its location. `origins(actor, reference)` requires
+  a separate `provenance` right and returns the original page mapping.
+- After an independently authorized [move or return](RECLASSIFY.md), pass
+  the reviewed `Move` and confirmed `Receipt` to `apply_move(actor, move, receipt)`.
+  This requires `read` and distinct `update_location` permission. It verifies
+  the completed journal entry and target identity and updates only the
+  matching prior occurrence. Retain the approved move and receipt until
+  the update is confirmed. If interruption leaves an old catalog location,
+  the page reference refuses to open it. Reconcile the move and apply the
+  original verified receipt. This is a separate transaction from the move.
+  Replaying an already applied receipt leaves the entry unchanged.
+
+## Compare exact and similar contents
+
+For exact grouping the catalog uses equal recorded digest and byte size to
+find candidates. It only opens a candidate file when the application grants
+`compare` for both exact occurrences. Before grouping it verifies the two
+file identities and compares the complete byte streams. It reuses one
+internal content record while preserving each file, occurrence, original
+name, provenance and access decision. A name match alone never groups files.
+The content group, matching candidates and internal counts never appear in
+inventory or page responses. Where authorized comparison was unavailable,
+the catalog keeps separate records. The operator can re-register the exact
+approved occurrence to reconcile now-permitted comparisons. Grouping never
+changes or deletes a file.
+
+An authorized producer can propose an explicit pair of similar occurrences
+with `suggest(actor, first, second)`. There is no similarity search or
+automatic acceptance. The application must grant `read` and
+`propose_similarity` for both occurrences. `proposal(actor, id)` requires
+`read` and `review_similarity` for both. The human decision uses
+`decide(actor, id, accept=True)` or `accept=False`, with current `read` and
+`decide_similarity` rights for both. Pending, accepted and declined outcomes
+survive restart. Repeating the same terminal decision returns that outcome.
+A changed or unverified occurrence requires a fresh review. Acceptance
+records a relationship and preserves both contents and their distinct
+permissions. Neither decision changes a file.
+
+## Recover and diagnose
+
+Preserve the private SQLite catalog, verified archive files, transfer
+journals and trusted approval records together under the application's
+backup policy. Close the catalog during a file-level backup or use SQLite's
+consistent backup mechanism. Reopen a restored catalog against its validated
+root. Recheck permissions and verified placements before resolving old
+references. If only approved placement records survive, populate an empty
+catalog with `register`, keeping occurrence keys, source page references and
+filing jobs unchanged. Reconcile confirmed moves to their final location
+first. An empty rebuild does not restore missing similarity decisions.
+
+The database stores approved metadata, including private paths, revision
+identifiers, page mappings and decisions. No original file bytes, staged
+bytes or extracts are written to SQL. Use the same [safe diagnostics](BATCHES.md#report-failures-safely)
+as archive completion. A missing or hidden occurrence or proposal gives
+the same unavailable response. A stale or conflicting authorized change
+requires review and never replaces an existing record. A diagnostic sink
+failure leaves the recent event available to separately authorized
+callers through the bounded in-memory buffer.
+
+This is a local library pilot. Installed CRAFT integration, administration of
+real accounts and permissions, cross-host recovery and production backup
+verification remain separate work.
