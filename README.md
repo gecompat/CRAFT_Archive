@@ -1,6 +1,20 @@
 # CRAFT Archive
 
-CRAFT Archive is an optional module for reviewing incoming documents. This local Python pilot lets you put pages in order, keep two letters in the same scan separate and copy an explicitly assigned file to a new destination. The source stays in place.
+CRAFT Archive helps people who receive scanned correspondence review which pages belong together and file documents in the right place. The standalone Python pilot lets operators and developers try that workflow with fictional documents before connecting it to a real collection.
+
+Archive is the optional filing module in [CRAFT Universe](https://github.com/gecompat/CRAFT#readme). CRAFT provides search, source references and access checks. Archive handles decisions about page grouping and placement. The exercises run independently. Connection to an installed CRAFT catalog remains to be evaluated, including whether search references follow a file after a move.
+
+## What the pilot checks
+
+Imagine scanning two letters in one batch. The operator checks the page order and corrects the boundary between the letters using supplied page metadata. A reader approved for one letter sees only its pages. Copying the physical scan requires separate approval covering every page in both letters. [Page review guide](docs/SCANS.md)
+
+| Task | What happens in the pilot |
+| --- | --- |
+| Copy an incoming scan | The caller supplies the approved whole file, expected revision and destination. The pilot refuses incomplete input or conflicting destinations, verifies the copy and leaves the original in place. [Copy exercise](docs/PILOT.md) |
+| Review an existing archive under a new rule | Preview how confirmed items in year folders would be placed in year and supplier folders. The preview shows unchanged placements, manual decisions and conflicts. The operator chooses which proposed moves to confirm. [Reclassification exercise](docs/RECLASSIFY.md) |
+| Recover or return a moved file | On one local volume with exclusive control of the managed paths, the pilot checks its journal after interruption. A return to the previous place requires separate approval and a vacant destination. The move preserves file identity, revision and page order. [Recovery and return](docs/RECLASSIFY.md#reconcile-or-return) |
+
+Use synthetic data only. The pilot uses supplied page metadata. Scanner input, OCR, password-protected storage and use on real collections are outside the demonstrated scope.
 
 ## Try the pilot
 
@@ -11,20 +25,16 @@ cd src
 python -B -m craft_archive.demo
 ```
 
-Use `python3` if that is the Python command on your system. The example creates temporary fictional inputs, prints a JSON report and cleans up its own files. It uses Python's built-in SQLite support in memory and needs no separate database service, scanner or Knowledgebase installation.
+Use `python3` if that is the Python command on your system. The example creates temporary fictional inputs and cleans them up. Its JSON report shows two letters, two visible pages, a completed copy, confirmation on retry and preservation of the original.
 
-## What the pilot checks
+```json
+{"copy": "copied", "letters": 2, "original_preserved": true, "retry": "confirmed", "visible_pages": 2}
+```
 
-- **Which pages belong together?** Review scan order and correct a logical split. Each request keeps its original page boundaries. A new preview must use the current assignment. Copying a shared original requires permission for every page.
-- **Is the input complete?** A trusted caller supplies the expected revision and assignment. A partial input or conflicting destination stops the operation. Changes to permissions apply from the next request, including a retry.
-- **Did the copy finish?** The transfer checks file identity and content. After an interruption, reconcile the local journal and the destination before retrying. Never infer success from a matching filename.
-
-**Review an existing archive.** Run the [reclassification exercise](docs/RECLASSIFY.md) with Python 3.10 or later on a private local filesystem with hard links. It previews a year-and-supplier rule, then moves one approved selection and tests recovery.
-
-Use only synthetic data. This pilot works with supplied page metadata. Physical scanning, OCR, password-protected storage and automatic removal of source files are outside its scope.
+The example uses Python's built-in SQLite support in memory. It needs no separate database service, scanner or Knowledgebase installation.
 
 ## Help shape the module
 
-Describe a fictional filing decision with the expected destination and one case where the operation must stop. Do not post personal scans, actual folder names or file listings.
+Describe a fictional filing decision with the expected destination and one case where the operation must stop. Keep personal scans, actual folder names and file listings private.
 
 [Project plan](docs/PLAN.md) · [Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
