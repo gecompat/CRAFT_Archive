@@ -30,4 +30,10 @@ Call `view(actor, letter, revision, action)` for `preview`, `search` or `ocr`. T
 
 An OCR view starts one pending request per actor, letter and revision. Serialize work for each such key. Call `complete_ocr(actor, letter, revision)` when processing finishes. Completion makes a fresh decision and verifies the assignment is still current before accepting a result. An attempted completion consumes the request even if rights have been revoked. A later retry needs a new authorized request. Corrections and undo discard all pending requests. Completion accepts no text and never changes page assignments.
 
+## OCR worker boundary
+
+The calling application renders only the authorized pages in logical order and applies their reviewed rotations. It can submit those images to a local OCR worker and associate the result with the exact pending request. It must discard the result on cancellation, changed page assignment, source revision or lost authorization. A retry requires a fresh authorized request.
+
+Synthetic integration exercises used WinRT on Windows and Tesseract with German language data on Ubuntu. They checked image selection and orientation, result delivery and refusal after changes or worker failure. Archive supplies no OCR engine. Recording recognized text or exposing it through a search index or portal requires a separate integration and rights decision.
+
 Run the synthetic checks from the repository root with Python 3.10 or later using [the test setup](../CONTRIBUTING.md#check-the-pilot). Select the file with `python -B -m unittest discover -s tests -p test_scans.py` after adding `src` to the Python import path. Repeat with `test_permissions.py` for concurrent changes, cancellation, delayed completions and shared-file isolation.

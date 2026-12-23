@@ -2,7 +2,7 @@
 
 CRAFT Archive helps people who receive scanned correspondence review which pages belong together and file documents in the right place. The standalone Python pilot lets operators and developers try that workflow with fictional documents before connecting it to a real collection.
 
-Archive is the optional filing module in [CRAFT Universe](https://github.com/gecompat/CRAFT#readme). CRAFT provides search, source references and access checks. Archive handles decisions about page grouping and placement. The exercises run independently. Connection to an installed CRAFT catalog remains to be evaluated, including whether search references follow a file after a move.
+Archive is the optional filing module in [CRAFT Universe](https://github.com/gecompat/CRAFT#readme). CRAFT provides search, source references and access checks. Archive handles decisions about page grouping and placement. The local catalog registers confirmed placements. After a caller verifies and records a move or a separately approved return, the same page reference resolves at the new location, including after restart. The caller supplies current rights and must connect catalog updates to any installed CRAFT search index or portal.
 
 ## What the pilot checks
 
@@ -17,7 +17,7 @@ Imagine scanning two letters in one batch. The operator checks the page order an
 | Keep a stable document reference | Register confirmed placements in a local catalog. Each occurrence keeps its own name, page references and access checks even when it shares identical content with another file. [Catalog exercise](docs/CATALOG.md) |
 | Recover or return a moved file | On one local volume with exclusive control of the managed paths, the pilot checks its journal after interruption. A return to the previous place requires separate approval and a vacant destination. The move preserves file identity, revision and page order. [Recovery and return](docs/RECLASSIFY.md#reconcile-or-return) |
 
-Use synthetic data only. The pilot uses supplied page metadata. Scanner input, OCR, password-protected storage and use on real collections are outside the demonstrated scope.
+Use synthetic data only. The pilot uses supplied page metadata. Synthetic integration exercises passed selected page images to a local WinRT or Tesseract worker and checked whether its results could be returned under current rights. Archive supplies the review and completion checks. The caller provides the OCR engine and decides how approved results are used. [OCR boundary](docs/SCANS.md#ocr-worker-boundary)
 
 ## Try the pilot
 
@@ -35,6 +35,8 @@ Use `python3` if that is the Python command on your system. The example creates 
 ```
 
 The example uses Python's built-in SQLite support in memory. It needs no separate database service, scanner or Knowledgebase installation.
+
+To follow a page reference through a confirmed move and return, run the [catalog exercise](docs/CATALOG.md#try-the-synthetic-exercise) from the repository root. It also checks that separate readers see only their own occurrences.
 
 ## Help shape the module
 
