@@ -161,41 +161,44 @@ class BatchArchive:
     @contextmanager
     def _confirmed_document(self, actor, approval_id):
         """Check the existing deposit without publishing or resuming a transfer."""
-        with transfer._errors():
-            approved = self._approval(actor, approval_id, DocumentApproval)
-            pages, layout = self._layout(approved.layout)
-            try:
-                plan = self._document(actor, approved, pages, layout, approved.layout)
-            except _OutputMismatch:
-                raise transfer.CopyError("Approved document output does not match.") from None
-            _, origins = self._selection(approved, pages, layout, approved.layout)
+        with ExitStack() as locks:
+            with transfer._errors():
+                approved = self._approval(actor, approval_id, DocumentApproval)
+                pages, layout = self._layout(approved.layout)
+                try:
+                    plan = self._document(actor, approved, pages, layout, approved.layout)
+                except _OutputMismatch:
+                    raise transfer.CopyError("Approved document output does not match.") from None
+                _, origins = self._selection(approved, pages, layout, approved.layout)
 
-            def current():
-                return self._current(approved.layout)
+                def current():
+                    return self._current(approved.layout)
 
-            # A missing copy record is not a request to create a new destination.
-            transfer._plan_guard(plan, current)
-            record = transfer._record(plan)
-            transfer._require(record and record["phase"] == "complete")
+                # A missing copy record is not a request to create a new destination.
+                transfer._plan_guard(plan, current)
+                record = transfer._record(plan)
+                transfer._require(record and record["phase"] == "complete")
 
-            def verified_stamp():
-                active = self._approval(actor, approval_id, DocumentApproval)
-                transfer._allow(lambda: active == approved and str(active.target) == str(approved.target)
-                                and self._allowed(actor, active, origins, ("inspect", "copy")))
-                target = archive._verified_target(plan, current)
-                transfer._guard(plan, current, content=True)
-                transfer._require(transfer._single(plan.destination) == target)
-                return target
+                def verified_stamp():
+                    active = self._approval(actor, approval_id, DocumentApproval)
+                    transfer._allow(lambda: active == approved and str(active.target) == str(approved.target)
+                                    and self._allowed(actor, active, origins, ("inspect", "copy")))
+                    target = archive._verified_target(plan, current)
+                    transfer._guard(plan, current, content=True)
+                    transfer._require(transfer._single(plan.destination) == target)
+                    return target
 
-            with transfer._lock(plan):
+                locks.enter_context(transfer._lock(plan))
                 stamp = verified_stamp()
                 evidence = _ConfirmedDocument(self._placement(approved, stamp), plan.operation_id,
                                               self._source, origins)
 
-                def confirm():
+            def confirm():
+                with transfer._errors():
                     transfer._require(verified_stamp() == stamp)
 
-                yield evidence, confirm
+            # The lock spans the catalog commit, but its errors belong to the catalog.
+            yield evidence, confirm
 
     def store(self, actor, approval_id):
         """Publish only the approved letter; never remove the shared input here."""

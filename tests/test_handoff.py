@@ -219,6 +219,28 @@ class HandoffTests(unittest.TestCase):
         with self.catalog() as catalog:
             self.assertEqual(self.handoff(catalog, approval).key, placement.key)
 
+    def test_non_sqlite_catalog_failure_after_write_keeps_catalog_diagnosis(self):
+        approval, placement = self.deposit()
+        with self.catalog() as catalog:
+            real_register = catalog._register
+
+            def fail_after_write(*args, **kwargs):
+                real_register(*args, **kwargs)
+                raise ValueError("synthetic private decoding error")
+
+            with patch.object(catalog, "_register", fail_after_write):
+                with self.assertRaises(CatalogError) as failure:
+                    self.handoff(catalog, approval)
+            report = failure.exception.notice
+            event = catalog.read_diagnostic("diagnostician", report.reference)
+            self.assertEqual((event.operation, event.stage, event.category, event.cause),
+                             ("register_batch_document", "catalog", "catalog", "unknown"))
+            self.assertNotIn("decoding error", repr(event))
+            self.assertEqual(catalog.inventory("operator", (placement.key,)), ())
+        self.assert_deposit(placement.stamp)
+        with self.catalog() as catalog:
+            self.assertEqual(self.handoff(catalog, approval).key, placement.key)
+
     def test_hidden_and_missing_approvals_share_the_same_public_response(self):
         approval, placement = self.deposit()
         with self.catalog() as catalog:
