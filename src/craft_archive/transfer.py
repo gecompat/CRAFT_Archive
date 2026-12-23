@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,12 @@ class CopyPlan:
     operation_id: str
     _source_stamp: tuple[int, ...]
     _parents: tuple[tuple[int, int], ...]
+
+    corrected: bytes | None = field(default=None, repr=False)
+
+    @property
+    def output_revision(self):
+        return self.revision if self.corrected is None else hashlib.sha256(self.corrected).hexdigest()
 
     @property
     def source_stamp(self) -> tuple[int, ...]:
@@ -169,19 +176,29 @@ def _name(path):
     return os.path.normcase(str(path))
 
 
-def _operation(source, destination, journal, stamp, parents, revision):
-    return _key([_name(source), _name(destination), _name(journal), stamp, parents, revision])
+def _operation(source, destination, journal, stamp, parents, revision, corrected=None):
+    fields = [_name(source), _name(destination), _name(journal), stamp, parents, revision]
+    if corrected is not None:
+        _require(type(corrected) is bytes and corrected, "Expected a complete corrected scan.")
+        fields.append(hashlib.sha256(corrected).hexdigest())
+    return _key(fields)
 
 
-def _guard(plan, integrity, *, content=False):
+def _plan_guard(plan, integrity):
     _allow(integrity)
     for path in (plan.source, plan.destination, plan.journal_dir):
         _safe_path(path)
     _require(plan.operation_id == _operation(plan.source, plan.destination, plan.journal_dir,
-                                             plan._source_stamp, plan._parents, plan.revision))
+                                             plan._source_stamp, plan._parents, plan.revision, plan.corrected))
     _require(_locations(plan.source, plan.destination, plan.journal_dir) == plan._parents)
+    expected_size = plan.source_stamp[2] if plan.corrected is None else len(plan.corrected)
+    _require(plan.size == expected_size)
+
+
+def _guard(plan, integrity, *, content=False):
+    _plan_guard(plan, integrity)
     stamp = _single(plan.source)
-    _require(stamp == plan._source_stamp and stamp[2] == plan.size)
+    _require(stamp == plan.source_stamp)
     if content:
         _require(_digest(plan.source, stamp) == plan.revision)
 
@@ -295,7 +312,7 @@ def _published(plan, record):
             _require(target == stage and target[-1] == 2)
         else:
             _require(record["phase"] == "published" and target[-1] == 1)
-    _require(_digest(plan.destination, target) == plan.revision)
+    _require(_digest(plan.destination, target) == plan.output_revision)
     return target
 
 
@@ -319,7 +336,7 @@ def revision_of(path: Path, *, authorize: Callable[[], bool]) -> str:
     return inspect_source(path, authorize=authorize)[0]
 
 
-def plan_copy(source: Path, destination: Path, journal_dir: Path, *,
+def plan_copy(source: Path, destination: Path, journal_dir: Path, *, corrected: bytes | None = None,
               authorize: Callable[[], bool], integrity: Callable[[], bool] = lambda: True) -> CopyPlan:
     """Simulate a single copy without creating files or reserving names."""
     with _errors():
@@ -331,8 +348,9 @@ def plan_copy(source: Path, destination: Path, journal_dir: Path, *,
         parents = _locations(source, destination, journal_dir)
         stamp = _single(source)
         revision = _digest(source, stamp)
-        operation = _operation(source, destination, journal_dir, stamp, parents, revision)
-        plan = CopyPlan(source, destination, journal_dir, revision, stamp[2], operation, stamp, parents)
+        operation = _operation(source, destination, journal_dir, stamp, parents, revision, corrected)
+        size = stamp[2] if corrected is None else len(corrected)
+        plan = CopyPlan(source, destination, journal_dir, revision, size, operation, stamp, parents, corrected)
         _guard(plan, integrity)
         record = _record(plan)
         if _entry(destination) is not None:
@@ -349,8 +367,11 @@ def _copy_bytes(plan, stage, stamp, integrity):
     _guard(plan, integrity)
     current = _single(stage)
     _require(current[:2] == tuple(stamp[:2]) and current[2] <= plan.size)
-    with _open(plan.source, "rb") as source, _open(stage, "r+b") as output:
-        _require(_descriptor(source) == plan._source_stamp and _descriptor(output) == current)
+    payload = _open(plan.source, "rb") if plan.corrected is None else BytesIO(plan.corrected)
+    with payload as source, _open(stage, "r+b") as output:
+        _require(_descriptor(output) == current)
+        if plan.corrected is None:
+            _require(_descriptor(source) == plan.source_stamp)
         remaining = current[2]
         while remaining:
             size = min(_CHUNK, remaining)
@@ -359,7 +380,8 @@ def _copy_bytes(plan, stage, stamp, integrity):
             remaining -= size
         while block := source.read(_CHUNK):
             _guard(plan, integrity)
-            _require(_descriptor(source) == plan._source_stamp)
+            if plan.corrected is None:
+                _require(_descriptor(source) == plan.source_stamp)
             before = _descriptor(output)
             _require(before[:2] == current[:2] and before[2] == output.tell()
                      and before[-1] == 1 and _single(stage)[:3] == before[:3])
@@ -368,7 +390,7 @@ def _copy_bytes(plan, stage, stamp, integrity):
     _sync(stage.parent)
     _guard(plan, integrity, content=True)
     ready = _single(stage)
-    _require(ready[:2] == current[:2] and _digest(stage, ready) == plan.revision)
+    _require(ready[:2] == current[:2] and _digest(stage, ready) == plan.output_revision)
     return ready
 
 
@@ -398,7 +420,7 @@ def _publish(plan, record, integrity):
     _require(_record(plan) == record and _entry(plan.destination) is None,
              "Destination conflict. Preserve both files.")
     stamp = _single(stage)
-    _require(stamp == tuple(record["stamp"]) and _digest(stage, stamp) == plan.revision)
+    _require(stamp == tuple(record["stamp"]) and _digest(stage, stamp) == plan.output_revision)
     _guard(plan, integrity)
     _require(_single(stage) == stamp and _entry(plan.destination) is None)
     # Atomic create-if-absent. Never fall back to replacement or a direct write.
@@ -428,6 +450,18 @@ def _finish(plan, record, integrity):
     _require(_single(plan.destination) == final and _record(plan) == record)
 
 
+def _execute_locked(plan, integrity):
+    _guard(plan, integrity, content=True)
+    record = _record(plan)
+    existing = _entry(plan.destination) is not None
+    if not existing:
+        record = _prepare(plan, record, integrity)
+        _publish(plan, record, integrity)
+    _finish(plan, record, integrity)
+    return CopyResult(plan.destination, plan.output_revision, plan.size, plan.operation_id,
+                      "confirmed" if existing else "copied")
+
+
 def execute_copy(plan: CopyPlan, *, authorize: Callable[[], bool],
                  integrity: Callable[[], bool] = lambda: True) -> CopyResult:
     """Execute or reconcile under a per-destination local worker lock."""
@@ -435,12 +469,4 @@ def execute_copy(plan: CopyPlan, *, authorize: Callable[[], bool],
         _allow(authorize)
         _guard(plan, integrity, content=True)
         with _lock(plan):
-            _guard(plan, integrity, content=True)
-            record = _record(plan)
-            existing = _entry(plan.destination) is not None
-            if not existing:
-                record = _prepare(plan, record, integrity)
-                _publish(plan, record, integrity)
-            _finish(plan, record, integrity)
-            return CopyResult(plan.destination, plan.revision, plan.size, plan.operation_id,
-                              "confirmed" if existing else "copied")
+            return _execute_locked(plan, integrity)

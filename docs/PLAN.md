@@ -6,6 +6,8 @@ The local Python pilot reviews supplied scan metadata and separates logical lett
 
 The [local reclassification exercise](RECLASSIFY.md) reviews confirmed synthetic archive entries under a new rule, relocates selected files on a single local volume, and checks restart reconciliation and return. A calling application must supply the inventory, approval and permission decisions and record the confirmed location.
 
+The [single-file archive exercise](ARCHIVE.md) checks source retention, confirmed removal, recovery and an explicit placement handoff for a later rule review. It uses synthetic files and a trusted caller. Shared scan output completion and broader duplicate handling need separate evidence.
+
 ## Planned work and evidence
 
 | Proposed work | Evidence needed |

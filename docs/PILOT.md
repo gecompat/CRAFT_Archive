@@ -43,4 +43,6 @@ The default action is `inspect` with no destination. For a copy, the trusted cal
 
 Call `execute(actor, preview)` only after review. The operation creates a separate copy and keeps the original. It cannot move, replace, delete or automatically undo a file. If the source, assignment or destination changes, stop and reconcile. An interruption can leave staged data or a published copy. Keep the private journal and inspect the actual destination before retrying. After restart, check the current assignment and rights again, obtain a fresh receipt and prepare the same operation against the original journal.
 
+The [single-file archive exercise](ARCHIVE.md) adds an explicit archive action with optional source retention and a separately authorized removal phase. This copy walkthrough keeps the source in place.
+
 See [page review](SCANS.md) and [copy and recovery](TRANSFER.md) for the separate contracts. This pilot uses supplied page metadata and synthetic grants. It does not connect to a scanner, run OCR, monitor a live directory, perform access-control administration or support network filesystems and encrypted archives.

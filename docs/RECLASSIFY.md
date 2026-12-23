@@ -29,6 +29,8 @@ reports unchanged, manually placed and conflicting entries, and moves one
 confirmed selection. It also checks interruption, fresh permissions and
 return to the previous place. It removes its temporary files.
 
+The [archive completion exercise](ARCHIVE.md) can hand a verified placement to this workflow. The calling application attaches trusted page and classification metadata and supplies current rights for the new request.
+
 ## Establish the scope
 
 - Use an existing private managed root and a separate private journal directory

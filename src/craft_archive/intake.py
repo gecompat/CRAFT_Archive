@@ -5,8 +5,10 @@ from pathlib import Path
 import re
 from threading import Lock
 from typing import Callable
+from uuid import uuid4
 
-from .transfer import CopyPlan, CopyResult, execute_copy, inspect_source, plan_copy
+from .archive import ArchiveResult, RemovalScope, _complete, _safe_scope
+from .transfer import CopyPlan, CopyResult, _key, execute_copy, inspect_source, plan_copy
 
 
 class IntakeError(ValueError):
@@ -28,15 +30,27 @@ class Assignment:
     mode: str = field(default="once", kw_only=True)
     action: str = field(default="inspect", kw_only=True)
     targets: tuple[Path, ...] = field(default=(), kw_only=True)
+    keep_source: bool = field(default=False, kw_only=True)
+    corrected_revision: str | None = field(default=None, kw_only=True)
+
+    @property
+    def removes_source(self):
+        return self.action == "archive" and not self.keep_source
 
     def __post_init__(self):
+        if type(self.keep_source) is not bool or (self.keep_source and self.action != "archive"):
+            raise IntakeError("Select retention for an archive request.")
+        if self.corrected_revision is not None and (
+                self.action != "archive" or type(self.corrected_revision) is not str
+                or not re.fullmatch("[0-9a-f]{64}", self.corrected_revision)):
+            raise IntakeError("Confirm the corrected archive revision.")
         if (not all(isinstance(s, str) and s.strip() for s in (self.key, self.rule))
-                or self.mode not in ("once", "watched") or self.action not in ("inspect", "copy")):
+                or self.mode not in ("once", "watched") or self.action not in ("inspect", "copy", "archive")):
             raise IntakeError("Select one source, a versioned rule and a supported action.")
         if self.revision is not None and not (
                 isinstance(self.revision, str) and re.fullmatch("[0-9a-f]{64}", self.revision)):
             raise IntakeError("Confirm the full source revision.")
-        if type(self.targets) is not tuple or len(self.targets) != int(self.action == "copy"):
+        if type(self.targets) is not tuple or len(self.targets) != int(self.action != "inspect"):
             raise IntakeError("Resolve the destination before assigning a copy.")
         for path in (self.source, *self.targets):
             if (not isinstance(path, Path) or not path.is_absolute()
@@ -59,15 +73,21 @@ class Receipt:
 class Preview:
     receipt: Receipt
     transfer: CopyPlan
+    approval_id: str | None = None
+    retention_reason: str | None = None
 
 
 class Intake:
     """A trusted caller owns the rule registry, identity and current access decisions."""
 
     def __init__(self, current: Callable[[str], Assignment | None],
-                 authorize: Callable[[str, Assignment, tuple[str, ...]], bool]):
+                 authorize: Callable[[str, Assignment, tuple[str, ...]], bool], *,
+                 removal_scope: Callable[[str, Assignment, CopyPlan], RemovalScope] | None = None,
+                 approved_archive: Callable[[str, str], Preview | None] | None = None):
         self._current = current
         self._authorize = authorize
+        self._removal_scope = removal_scope
+        self._approved_archive = approved_archive
         self._receipts = {}
         self._previews = {}
         self._lock = Lock()
@@ -81,14 +101,16 @@ class Intake:
             raise PermissionError("Assignment unavailable.")
         return item
 
-    def _check(self, actor, item, *, copy=False):
+    def _check(self, actor, item, *, copy=False, remove=False):
         if (not isinstance(actor, str) or not actor.strip()
-                or (copy and item.action != "copy")):
+                or (copy and item.action == "inspect")):
             raise PermissionError("Unavailable.")
         if not item.matches(self._lookup(item.key)):
             raise IntakeError("Assignment changed. Review the current rule.")
         try:
             required = ("inspect", "copy") if copy else ("inspect",)
+            if remove:
+                required += ("move", "delete")
             allowed = self._authorize(actor, item, required) is True
         except Exception:
             allowed = False
@@ -140,23 +162,96 @@ class Intake:
                 raise IntakeError("Review the copy again.")
         return True
 
-    def prepare(self, actor: str, receipt: Receipt, journal_dir: Path) -> Preview:
-        """Review one whole-file copy. A new review replaces the previous preview."""
+    def prepare(self, actor: str, receipt: Receipt, journal_dir: Path, *,
+                corrected: bytes | None = None) -> Preview:
+        """Review one transfer. A new review replaces the previous preview."""
         item = receipt.assignment
         admitted = self._check(actor, item, copy=True)
         self._guard(actor, receipt)
-        transfer = plan_copy(item.source, item.targets[0], journal_dir,
+        transfer = plan_copy(item.source, item.targets[0], journal_dir, corrected=corrected,
                              authorize=lambda: admitted, integrity=lambda: self._guard(actor, receipt))
+        if ((corrected is None) != (item.corrected_revision is None)
+                or transfer.output_revision != (item.corrected_revision or item.revision)):
+            raise IntakeError("Review the approved output again.")
         if transfer.revision != item.revision or transfer.source_stamp != receipt.source_stamp:
             raise IntakeError("Source changed. Inspect the current file again.")
+        if item.action == "archive":
+            reason = self._retention_reason(actor, item, transfer)
+            preview = Preview(receipt, transfer, uuid4().hex, reason)
+        else:
+            preview = Preview(receipt, transfer)
         self._guard(actor, receipt)
-        preview = Preview(receipt, transfer)
         with self._lock:
             self._previews[actor, item.key] = preview
         return preview
 
-    def execute(self, actor: str, preview: Preview) -> CopyResult:
-        admitted = self._check(actor, preview.receipt.assignment, copy=True)
+    def execute(self, actor: str, preview: Preview) -> CopyResult | ArchiveResult:
+        item = preview.receipt.assignment
+        admitted = self._check(actor, item, copy=True)
         self._guard(actor, preview.receipt, preview)
-        return execute_copy(preview.transfer, authorize=lambda: admitted,
-                            integrity=lambda: self._guard(actor, preview.receipt, preview))
+
+        def current():
+            return self._guard(actor, preview.receipt, preview)
+
+        if item.action == "archive":
+            return self._archive(actor, preview, current)
+        return execute_copy(preview.transfer, authorize=lambda: admitted, integrity=current)
+
+    def resume_archive(self, actor: str, approval_id: str) -> ArchiveResult:
+        """Load the exact previously approved archive from the trusted application."""
+        if (not isinstance(actor, str) or not actor.strip()
+                or self._approved_archive is None or type(approval_id) is not str
+                or not re.fullmatch("[0-9a-f]{32}", approval_id)):
+            raise PermissionError("Approved archive unavailable.")
+        try:
+            preview = self._approved_archive(actor, approval_id)
+        except Exception:
+            raise PermissionError("Approved archive unavailable.") from None
+        if type(preview) is not Preview or preview.approval_id != approval_id:
+            raise PermissionError("Approved archive unavailable.")
+        item = preview.receipt.assignment
+        if item.action != "archive":
+            raise PermissionError("Approved archive unavailable.")
+        self._check(actor, item, copy=True)
+
+        def current():
+            return item.matches(self._lookup(item.key))
+
+        return self._archive(actor, preview, current)
+
+    def _may_remove(self, actor, item):
+        try:
+            return self._check(actor, item, copy=True, remove=True)
+        except (PermissionError, IntakeError):
+            return False
+
+    def _scope(self, actor, item, plan):
+        if self._removal_scope is not None:
+            return self._removal_scope(actor, item, plan)
+        return None
+
+    def _retention_reason(self, actor, item, plan):
+        if item.keep_source:
+            return "requested_retention"
+        if not self._may_remove(actor, item):
+            return "removal_not_authorized"
+        return _safe_scope(lambda: self._scope(actor, item, plan))
+
+    def _archive(self, actor, preview, current):
+        item = preview.receipt.assignment
+        plan = preview.transfer
+        if (preview.approval_id is None or str(plan.source) != str(item.source)
+                or str(plan.destination) != str(item.targets[0])
+                or plan.revision != item.revision or plan.source_stamp != preview.receipt.source_stamp
+                or ((plan.corrected is None) != (item.corrected_revision is None))
+                or plan.output_revision != (item.corrected_revision or item.revision)):
+            raise IntakeError("Review this exact archive assignment and output.")
+
+        reason = preview.retention_reason or self._retention_reason(actor, item, plan)
+        scope_id = _key([preview.approval_id, preview.retention_reason, item.key, item.rule,
+                         item.mode, item.keep_source, str(item.source), str(item.targets[0]),
+                         item.revision, item.corrected_revision])
+        return _complete(plan, scope_id=scope_id, key=item.key, rule=item.rule,
+                         retention_reason=reason,
+                         authorize_removal=lambda: self._may_remove(actor, item),
+                         get_scope=lambda: self._scope(actor, item, plan), integrity=current)

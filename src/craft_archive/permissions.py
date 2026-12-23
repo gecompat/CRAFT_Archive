@@ -12,7 +12,7 @@ def _marker(*fields):
 
 def _file(item):
     return _marker("file", item.key, str(item.source), item.rule, item.revision, item.mode,
-                   item.action, tuple(map(str, item.targets)))
+                   item.action, item.keep_source, item.corrected_revision, tuple(map(str, item.targets)))
 
 
 def _actor(actor):
@@ -57,7 +57,9 @@ class Permissions:
 
     def set_file(self, actor, item, action, pages):
         """Replace an actor's physical page grants. Copy includes the exact destination."""
-        if action not in ("inspect", "copy") or (action == "copy" and item.action != "copy"):
+        if (action not in ("inspect", "copy", "move", "delete")
+                or (action == "copy" and item.action == "inspect")
+                or (action in ("move", "delete") and not item.removes_source)):
             raise ValueError("Invalid file action.")
         self._replace(_actor(actor), _file(item), action, pages)
 
@@ -82,7 +84,7 @@ class Permissions:
                                  ((*key, n) for n in set(numbers)))
 
     def __call__(self, actor, item, actions):
-        if actions not in (("inspect",), ("inspect", "copy")):
+        if actions not in (("inspect",), ("inspect", "copy"), ("inspect", "copy", "move", "delete")):
             return False
         return self._allows(actor, _file(item), actions)
 
@@ -93,7 +95,7 @@ class Permissions:
             row = self._db.execute("""
                 SELECT 1 FROM inventory AS i WHERE i.subject=? AND
                     (SELECT count(*) FROM grants AS g
-                     WHERE g.actor=? AND g.subject=i.subject AND g.action IN (?, ?)
+                     WHERE g.actor=? AND g.subject=i.subject AND g.action IN (?, ?, ?, ?)
                        AND g.page BETWEEN 1 AND i.size) = i.size * ?
-            """, (subject, _actor(actor), actions[0], actions[-1], len(actions))).fetchall()
+            """, (subject, _actor(actor), *(actions + (None,) * (4 - len(actions))), len(actions))).fetchall()
         return row == [(1,)]

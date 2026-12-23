@@ -5,6 +5,8 @@ exercise. A copy preserves the entire byte stream, including every page.
 If only some pages are approved, decline the whole-file transfer. No
 metadata extraction, page transformation, move or source cleanup is included.
 
+For a separate authorized removal phase and a confirmed placement receipt, see the [single-file archive exercise](ARCHIVE.md).
+
 ## Establish the boundary first
 
 - Use existing private directories on a local filesystem with stable file
