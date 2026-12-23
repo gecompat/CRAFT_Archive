@@ -10,6 +10,10 @@ This repository contains a local pilot for an optional document and media module
 - Keep the [public project plan](docs/PLAN.md) current with supported workflows, planned work, dependencies and pending evidence.
 - Verify every changed link and example. When behavior changes, update the affected instructions in the same change.
 
+## Error reporting
+
+For new or changed behavior, give users a clear operation, effect and safe next step. Provide authorized diagnosis with a safe category, component, operation, cause (or unknown), and an opaque reference matching the message. Keep missing and hidden objects indistinguishable to unauthorized readers. Exclude paths, secrets, content and raw exceptions. Verify partial effects and diagnostic failure. Issue a reference only when a diagnostic record is available.
+
 ## Technical work
 
 - Process only explicitly assigned sources. Inspection, copying, moving, replacing and deleting require distinct authority. Preserve protected locations. Do not infer write permission from search access.

@@ -20,6 +20,8 @@ Pass the [local SQL authority](PILOT.md#one-decision-per-request) as `authorize`
 
 `assign(letters, *, rotations=None, exclude=(), resolved=False)` accepts a complete mapping of opaque letter IDs to ordered input ID lists. Use keyword arguments for rotations, exclusions and resolution. Include every observation exactly once, either in one letter or in the exclusion list. Repeated copies of the same physical page or competing revisions of one source cannot both be assigned. Keep unresolved material at intake. Set `resolved=True` only after an operator has reviewed every warning and exclusion. This decision never fills gaps or deletes an original.
 
+Use `pending` to defer unresolved observations explicitly when reviewing a batch for partial archival. A pending observation is distinct from a deliberate exclusion. See the [batch exercise](BATCHES.md) for whole-source closure requirements.
+
 Reorder the lists, split a group or move a page between letters by submitting a new complete partition. Supply absolute clockwise corrections of 0, 90, 180 or 270 degrees by input ID. Omitted corrections retain their previous value. `undo()` restores the preceding partition and orientation. Both operations return a fresh batch revision. Original observations, exclusions and earlier assignments remain in memory. This pilot provides no persistent history.
 
 ## Reader and processing checks

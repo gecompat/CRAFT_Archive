@@ -29,7 +29,7 @@ protected and shared originals, and checks restart reconciliation. It also
 passes one confirmed placement to a separately approved [rule review](RECLASSIFY.md).
 All exercise files are temporary and synthetic.
 
-## Assign, review and approve
+## Assign and approve the review
 
 Follow the [intake contract](PILOT.md#what-the-calling-application-must-supply) and the
 [local storage requirements](TRANSFER.md#establish-the-boundary-first).
@@ -109,6 +109,11 @@ request and separately approve any proposed move and return. A receipt
 confers no ARC-23 permissions. This pilot does not update an external
 catalog or coordinate other modules.
 
-Use only synthetic files here. A real collection, multiple outputs from a
-shared original, network shares, recovery from system power loss and a
+See [batch completion](BATCHES.md) for reviewed outputs from a shared scan.
+
+Single-file outcomes include safe notices on retention and review. For a
+recent notice reference, an authorized caller can use `read_diagnostic` under
+a separately configured diagnostic grant. See [safe error reporting](BATCHES.md#report-failures-safely).
+
+Use only synthetic files here. A real collection, network shares, recovery from system power loss and a
 production storage or backup policy require separate evidence.

@@ -31,6 +31,7 @@ class CopyPlan:
     _parents: tuple[tuple[int, int], ...]
 
     corrected: bytes | None = field(default=None, repr=False)
+    binding: str | None = None
 
     @property
     def output_revision(self):
@@ -176,11 +177,14 @@ def _name(path):
     return os.path.normcase(str(path))
 
 
-def _operation(source, destination, journal, stamp, parents, revision, corrected=None):
+def _operation(source, destination, journal, stamp, parents, revision, corrected=None, binding=None):
     fields = [_name(source), _name(destination), _name(journal), stamp, parents, revision]
     if corrected is not None:
         _require(type(corrected) is bytes and corrected, "Expected a complete corrected scan.")
         fields.append(hashlib.sha256(corrected).hexdigest())
+    if binding is not None:
+        _require(type(binding) is str and re.fullmatch("[0-9a-f]{64}", binding))
+        fields.append(binding)
     return _key(fields)
 
 
@@ -189,7 +193,7 @@ def _plan_guard(plan, integrity):
     for path in (plan.source, plan.destination, plan.journal_dir):
         _safe_path(path)
     _require(plan.operation_id == _operation(plan.source, plan.destination, plan.journal_dir,
-                                             plan._source_stamp, plan._parents, plan.revision, plan.corrected))
+                                             plan._source_stamp, plan._parents, plan.revision, plan.corrected, plan.binding))
     _require(_locations(plan.source, plan.destination, plan.journal_dir) == plan._parents)
     expected_size = plan.source_stamp[2] if plan.corrected is None else len(plan.corrected)
     _require(plan.size == expected_size)

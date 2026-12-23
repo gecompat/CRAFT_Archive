@@ -8,7 +8,8 @@ from typing import Callable
 from uuid import uuid4
 
 from .archive import ArchiveResult, RemovalScope, _complete, _safe_scope
-from .transfer import CopyPlan, CopyResult, _key, execute_copy, inspect_source, plan_copy
+from .diagnostics import ArchiveUnavailable, DiagnosticBuffer, notice
+from .transfer import CopyError, CopyPlan, CopyResult, _key, execute_copy, inspect_source, plan_copy
 
 
 class IntakeError(ValueError):
@@ -83,14 +84,20 @@ class Intake:
     def __init__(self, current: Callable[[str], Assignment | None],
                  authorize: Callable[[str, Assignment, tuple[str, ...]], bool], *,
                  removal_scope: Callable[[str, Assignment, CopyPlan], RemovalScope] | None = None,
-                 approved_archive: Callable[[str, str], Preview | None] | None = None):
+                 approved_archive: Callable[[str, str], Preview | None] | None = None,
+                 diagnostics=None, authorize_diagnostic=None):
         self._current = current
         self._authorize = authorize
         self._removal_scope = removal_scope
         self._approved_archive = approved_archive
+        self._diagnostics = DiagnosticBuffer(diagnostics, authorize_diagnostic)
         self._receipts = {}
         self._previews = {}
         self._lock = Lock()
+
+    def read_diagnostic(self, actor, reference):
+        """Read a recent safe event only under a separate diagnosis grant."""
+        return self._diagnostics.read(actor, reference)
 
     def _lookup(self, key):
         try:
@@ -165,6 +172,14 @@ class Intake:
     def prepare(self, actor: str, receipt: Receipt, journal_dir: Path, *,
                 corrected: bytes | None = None) -> Preview:
         """Review one transfer. A new review replaces the previous preview."""
+        try:
+            return self._prepare(actor, receipt, journal_dir, corrected)
+        except (PermissionError, CopyError, IntakeError) as error:
+            if receipt.assignment.action == "archive":
+                self._archive_error("prepare_file", error)
+            raise
+
+    def _prepare(self, actor, receipt, journal_dir, corrected):
         item = receipt.assignment
         admitted = self._check(actor, item, copy=True)
         self._guard(actor, receipt)
@@ -187,18 +202,39 @@ class Intake:
 
     def execute(self, actor: str, preview: Preview) -> CopyResult | ArchiveResult:
         item = preview.receipt.assignment
-        admitted = self._check(actor, item, copy=True)
-        self._guard(actor, preview.receipt, preview)
+        try:
+            admitted = self._check(actor, item, copy=True)
+            self._guard(actor, preview.receipt, preview)
+        except (PermissionError, IntakeError) as error:
+            if item.action == "archive":
+                self._archive_error("complete_file", error)
+            raise
 
         def current():
             return self._guard(actor, preview.receipt, preview)
 
         if item.action == "archive":
-            return self._archive(actor, preview, current)
+            try:
+                return self._archive(actor, preview, current)
+            except IntakeError as error:
+                self._archive_error("complete_file", error)
         return execute_copy(preview.transfer, authorize=lambda: admitted, integrity=current)
 
     def resume_archive(self, actor: str, approval_id: str) -> ArchiveResult:
         """Load the exact previously approved archive from the trusted application."""
+        try:
+            return self._resume_archive(actor, approval_id)
+        except (PermissionError, IntakeError) as error:
+            self._archive_error("resume_file", error)
+
+    def _archive_error(self, operation, error):
+        if isinstance(error, PermissionError):
+            raise ArchiveUnavailable(notice(operation, "unavailable", self._diagnostics, stage="admission")) from None
+        reason = "invalid_output" if isinstance(error, IntakeError) else "reconcile_storage"
+        error.notice = notice(operation, reason, self._diagnostics, stage="review")
+        raise error from None
+
+    def _resume_archive(self, actor, approval_id):
         if (not isinstance(actor, str) or not actor.strip()
                 or self._approved_archive is None or type(approval_id) is not str
                 or not re.fullmatch("[0-9a-f]{32}", approval_id)):
@@ -254,4 +290,5 @@ class Intake:
         return _complete(plan, scope_id=scope_id, key=item.key, rule=item.rule,
                          retention_reason=reason,
                          authorize_removal=lambda: self._may_remove(actor, item),
-                         get_scope=lambda: self._scope(actor, item, plan), integrity=current)
+                         get_scope=lambda: self._scope(actor, item, plan), integrity=current,
+                         diagnostics=self._diagnostics)

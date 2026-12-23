@@ -52,6 +52,7 @@ class _Plan:
     excluded: tuple
     reviewed: bool
     restored_from: int | None = None
+    pending: tuple = ()
 
 
 def _observations(stacks):
@@ -145,9 +146,10 @@ class ScanBatch:
     def revision(self):
         return len(self._history) - 1
 
-    def assign(self, letters, *, rotations=None, exclude=(), resolved=False):
+    def assign(self, letters, *, rotations=None, exclude=(), resolved=False, pending=()):
         """Replace the entire logical partition, retaining all observations for review."""
         if (type(letters) is not dict or not letters or type(exclude) not in (list, tuple)
+                or type(pending) not in (list, tuple)
                 or type(resolved) is not bool or (rotations is not None and type(rotations) is not dict)):
             raise ValueError("Invalid assignment.")
         if (self.issues or exclude) and not resolved:
@@ -167,11 +169,12 @@ class ScanBatch:
                 origins.add(origin)
                 used.add(key)
             groups.append((letter, keys))
-        excluded = tuple(exclude)
-        if (any(not _number(key) for key in excluded)
-                or len(used) + len(excluded) != len(self._pages)
-                or used.union(excluded) != set(self._ids)):
-            raise ValueError("Assign or exclude every observation exactly once.")
+        excluded, pending = tuple(exclude), tuple(pending)
+        unassigned = excluded + pending
+        if (any(not _number(key) for key in unassigned)
+                or len(used) + len(unassigned) != len(self._pages)
+                or used.union(unassigned) != set(self._ids)):
+            raise ValueError("Assign, exclude or defer every observation exactly once.")
         changes = dict(rotations or {})
         if any(not _number(key) or key not in used or not _angle(angle)
                for key, angle in changes.items()):
@@ -181,7 +184,7 @@ class ScanBatch:
             for key, angle in changes.items():
                 angles[key - 1] = angle
             self._undo.append(self.revision)
-            self._history.append(_Plan(tuple(groups), tuple(angles), excluded, resolved))
+            self._history.append(_Plan(tuple(groups), tuple(angles), excluded, resolved, pending=pending))
             self._pending.clear()
             return self.revision
 
@@ -193,9 +196,17 @@ class ScanBatch:
             prior = self._undo.pop()
             plan = self._history[prior]
             self._history.append(_Plan(plan.letters, plan.rotations, plan.excluded,
-                                       plan.reviewed, restored_from=prior))
+                                       plan.reviewed, restored_from=prior, pending=plan.pending))
             self._pending.clear()
             return self.revision
+
+    def _archive_layout(self):
+        """Return a private snapshot for archival admission, not a reader view."""
+        with self._lock:
+            if not self.revision or None in self._order:
+                raise PermissionError("Unavailable.")
+            plan = self._history[-1]
+            return _marker("batch-layout", self._identity, self.revision), self._pages, plan
 
     def _subject(self, letter, revision):
         with self._lock:

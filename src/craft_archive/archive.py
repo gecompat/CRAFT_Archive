@@ -1,12 +1,13 @@
 """Confirm an approved single-file archive and report the disposition of its source."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import Literal
 
 from . import transfer as storage
 from .reclassify import Entry
+from .diagnostics import Notice, notice
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ class ArchiveResult:
     status: Literal["archived", "retained", "review"]
     reason: str | None = None
     placement: Placement | None = None
+    notice: Notice | None = field(default=None, compare=False)
 
 
 def _receipt_path(plan):
@@ -103,14 +105,18 @@ def _safe_scope(get_scope):
     return scope.retention_reason()
 
 
-def _try_remove(plan, scope_id, receipt, authorize_removal, get_scope, integrity):
+def _try_remove(plan, scope_id, receipt, authorize_removal, get_scope, integrity, *, extra_targets=()):
+    def targets():
+        return tuple((item.destination, _verified_target(item, integrity))
+                     for item in (plan, *extra_targets))
+
     def verify():
-        target = _verified_target(plan, integrity)
+        verified = targets()
         storage._guard(plan, integrity, content=True)
         storage._plan_guard(plan, integrity)
-        storage._require(storage._single(plan.destination) == target
+        storage._require(all(storage._single(path) == target for path, target in verified)
                          and storage._single(plan.source) == plan.source_stamp)
-        return target
+        return verified
 
     reason = _safe_scope(get_scope)
     if reason:
@@ -118,7 +124,7 @@ def _try_remove(plan, scope_id, receipt, authorize_removal, get_scope, integrity
     if receipt is None:
         receipt = _save(plan, scope_id, None, "removing", verify)
     storage._sync(plan.journal_dir)
-    target = verify()
+    verified = verify()
     if not authorize_removal():
         return "removal_not_authorized"
     # Recheck current policy after the separate rights decision. The caller
@@ -127,7 +133,8 @@ def _try_remove(plan, scope_id, receipt, authorize_removal, get_scope, integrity
     if reason:
         return reason
     storage._plan_guard(plan, integrity)
-    storage._require(_receipt(plan, scope_id) == receipt and storage._single(plan.destination) == target
+    storage._require(_receipt(plan, scope_id) == receipt
+                     and all(storage._single(path) == target for path, target in verified)
                      and storage._single(plan.source) == plan.source_stamp)
     try:
         plan.source.unlink()
@@ -137,15 +144,17 @@ def _try_remove(plan, scope_id, receipt, authorize_removal, get_scope, integrity
     storage._sync(plan.source.parent)
 
     def verify_removed():
-        _verified_target(plan, integrity)
+        targets()
         storage._require(storage._entry(plan.source) is None)
 
     _save(plan, scope_id, receipt, "removed", verify_removed)
     return None
 
 
-def _complete(plan, *, scope_id, key, rule, retention_reason, authorize_removal, get_scope, integrity):
+def _complete(plan, *, scope_id, key, rule, retention_reason, authorize_removal, get_scope, integrity,
+              diagnostics=None):
     """Run after intake grants whole-file inspection and copying for this request."""
+    stage = "reconcile"
     try:
         with storage._errors():
             storage._plan_guard(plan, integrity)
@@ -156,9 +165,12 @@ def _complete(plan, *, scope_id, key, rule, retention_reason, authorize_removal,
                     storage._require(storage._entry(plan.source) is None)
                     reason = None
                 else:
+                    stage = "store_output"
                     storage._execute_locked(plan, integrity)
+                    stage = "source_disposition"
                     reason = retention_reason or _try_remove(
                         plan, scope_id, receipt, authorize_removal, get_scope, integrity)
+                stage = "confirm_result"
                 target = _verified_target(plan, integrity)
                 if reason:
                     storage._guard(plan, integrity, content=True)
@@ -167,8 +179,10 @@ def _complete(plan, *, scope_id, key, rule, retention_reason, authorize_removal,
                 storage._require(storage._single(plan.destination) == target)
                 placement = Placement(key, rule, plan.destination, plan.output_revision, target)
                 return ArchiveResult(plan.operation_id, "retained" if reason else "archived",
-                                     reason, placement)
+                                     reason, placement,
+                                     notice("complete_file", reason, diagnostics, stage="source_disposition") if reason else None)
     except OSError:
         # A failed request may have published a destination or even removed the
         # source. Withhold a placement until the exact outcome can be verified.
-        return ArchiveResult(plan.operation_id, "review", "reconcile_storage")
+        return ArchiveResult(plan.operation_id, "review", "reconcile_storage",
+                             notice=notice("complete_file", "reconcile_storage", diagnostics, stage=stage))
