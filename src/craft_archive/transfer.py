@@ -224,9 +224,12 @@ def _sync(directory):
             os.close(descriptor)
 
 
-@contextmanager
 def _lock(plan):
-    path = _journal(plan).with_suffix(".lock")
+    return _file_lock(_journal(plan).with_suffix(".lock"))
+
+
+@contextmanager
+def _file_lock(path):
     if _entry(path) is not None:
         _single(path)
     with _open(path, "a+b") as lock:
@@ -245,12 +248,19 @@ def _lock(plan):
 
 
 def _save(plan, previous, phase, stamp, integrity):
-    _guard(plan, integrity)
-    _require(_record(plan) == previous)
+    def check():
+        _guard(plan, integrity)
+        _require(_record(plan) == previous)
+
     data = {"operation": plan.operation_id, "phase": phase, "stamp": list(stamp),
             "nonce": previous["nonce"] if previous else uuid4().hex}
-    path = _journal(plan)
-    scratch = plan.journal_dir / (uuid4().hex + ".tmp")
+    _replace_record(_journal(plan), data, plan._parents[2], check)
+    return data
+
+
+def _replace_record(path, data, directory_identity, check):
+    check()
+    scratch = path.parent / (uuid4().hex + ".tmp")
     owner = None
     try:
         with _open(scratch, "xb") as stream:
@@ -258,17 +268,16 @@ def _save(plan, previous, phase, stamp, integrity):
             raw = json.dumps(data).encode("ascii")
             _require(stream.write(raw) == len(raw))
             os.fsync(stream.fileno())
-        _guard(plan, integrity)
-        _require(_single(scratch)[:2] == owner and _record(plan) == previous)
+        check()
+        _require(_single(scratch)[:2] == owner)
         # Replacement applies only to our private metadata under the worker lock.
         os.replace(scratch, path)
     finally:
-        if owner and _directory(plan.journal_dir) == plan._parents[2]:
+        if owner and _directory(path.parent) == directory_identity:
             leftover = _entry(scratch)
             if leftover and leftover[:2] == owner and leftover[-1] == 1:
                 scratch.unlink()
-    _sync(plan.journal_dir)
-    return data
+    _sync(path.parent)
 
 
 def _published(plan, record):

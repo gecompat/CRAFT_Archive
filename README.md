@@ -19,6 +19,8 @@ Use `python3` if that is the Python command on your system. The example creates 
 - **Is the input complete?** A trusted caller supplies the expected revision and assignment. A partial input or conflicting destination stops the operation. Changes to permissions apply from the next request, including a retry.
 - **Did the copy finish?** The transfer checks file identity and content. After an interruption, reconcile the local journal and the destination before retrying. Never infer success from a matching filename.
 
+**Review an existing archive.** Run the [reclassification exercise](docs/RECLASSIFY.md) with Python 3.10 or later on a private local filesystem with hard links. It previews a year-and-supplier rule, then moves one approved selection and tests recovery.
+
 Use only synthetic data. This pilot works with supplied page metadata. Physical scanning, OCR, password-protected storage and automatic removal of source files are outside its scope.
 
 ## Help shape the module
