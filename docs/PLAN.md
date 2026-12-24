@@ -8,6 +8,11 @@ The [local reclassification exercise](RECLASSIFY.md) reviews confirmed synthetic
 
 The [single-file archive exercise](ARCHIVE.md) checks source retention, confirmed removal, recovery and an explicit placement handoff for a later rule review. It uses synthetic files and a trusted caller. The [batch exercise](BATCHES.md) covers independent outputs and one verified shared-source closure. The [local catalog exercise](CATALOG.md) records placements, verifies identical contents for authorized comparisons and preserves page references through reclassification. The synthetic caller also verified access and location updates after restart. The archive review interface has been exercised with real page images and local WinRT and Tesseract workers. An installed portal and search index still need a caller that records placement updates and controls use of OCR results.
 
+The [local batch confirmation API](CATALOG.md#confirm-a-complete-registered-batch)
+records one receipt for a verified set of registered outputs and preserves the
+shared original. The caller supplies the stable operation binding and current
+authority for a retry.
+
 ## Planned work and evidence
 
 | Proposed work | Evidence needed |

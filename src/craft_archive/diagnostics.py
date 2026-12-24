@@ -23,6 +23,8 @@ class Diagnostic:
     message: str
 
 
+_UNAVAILABLE_MESSAGE = "Archive request unavailable. No action was taken. Check the request or contact an operator."
+
 _REASONS = {
     "catalog_conflict": ("verification", "catalog_conflict",
                          "The catalog change was not confirmed. Verify the approved placement and current reference before retrying."),
@@ -32,8 +34,14 @@ _REASONS = {
                            "The catalog registration did not finish. Verify the approved stored document and journal before retrying registration."),
     "handoff_unconfirmed": ("catalog", "unknown",
                             "The catalog registration could not be confirmed. Reconcile the approved placement and catalog before retrying registration."),
-    "unavailable": ("access_or_assignment", "unavailable",
-                    "Archive request unavailable. No action was taken. Check the request or contact an operator."),
+    "unavailable": ("access_or_assignment", "unavailable", _UNAVAILABLE_MESSAGE),
+    "completion_evidence": ("verification", "completed_transfer_unconfirmed", _UNAVAILABLE_MESSAGE),
+    "completion_coverage": ("verification", "catalog_set_unconfirmed", _UNAVAILABLE_MESSAGE),
+    "completion_receipt": ("verification", "receipt_unconfirmed", _UNAVAILABLE_MESSAGE),
+    "completion_disabled": ("catalog", "completion_not_enabled",
+                            "The batch completion was not confirmed. Ask an operator to check catalog setup."),
+    "completion_unconfirmed": ("catalog", "unknown",
+                               "The batch completion could not be confirmed. Reconcile the catalog before retrying."),
     "invalid_output": ("approval", "unconfirmed_output",
                        "The document output could not be matched to the approval. Review the current document before retrying."),
     "pending_pages": ("review", "unresolved_pages",

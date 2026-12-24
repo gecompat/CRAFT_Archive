@@ -159,11 +159,13 @@ class BatchArchive:
                                  approval.rule, approval.target, approval.revision, stamp)
 
     @contextmanager
-    def _confirmed_document(self, actor, approval_id):
+    def _confirmed_document(self, actor, approval_id, *, expected=None):
         """Check the existing deposit without publishing or resuming a transfer."""
         with ExitStack() as locks:
             with transfer._errors():
                 approved = self._approval(actor, approval_id, DocumentApproval)
+                transfer._allow(lambda: expected is None or (
+                    approved == expected and str(approved.target) == str(expected.target)))
                 pages, layout = self._layout(approved.layout)
                 try:
                     plan = self._document(actor, approved, pages, layout, approved.layout)
@@ -199,6 +201,19 @@ class BatchArchive:
 
             # The lock spans the catalog commit, but its errors belong to the catalog.
             yield evidence, confirm
+
+    def _completion_documents(self, actor, approval_ids):
+        """Resolve an exact, fully assigned partition before ordering transfer locks."""
+        token = self.layout
+        pages, layout = self._layout(token)
+        documents = tuple(self._approval(actor, key, DocumentApproval) for key in approval_ids)
+        letters = {item.letter for item in documents}
+        transfer._allow(lambda: not layout.pending and not layout.excluded
+                        and len(letters) == len(documents) and letters == dict(layout.letters).keys()
+                        and all(item.layout == token for item in documents))
+        order = sorted(documents, key=lambda item: str(item.target).casefold())
+        transfer._allow(lambda: len({str(item.target).casefold() for item in order}) == len(order))
+        return pages, layout, order
 
     def store(self, actor, approval_id):
         """Publish only the approved letter; never remove the shared input here."""

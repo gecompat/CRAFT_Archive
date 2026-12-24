@@ -111,6 +111,43 @@ Use the same [local test setup](../CONTRIBUTING.md#check-the-pilot) with
 `python -B -m unittest discover -s tests -p test_handoff.py` to check original
 page order, unchanged replay and failure without refiling.
 
+### Confirm a complete registered batch
+
+A trusted local caller can opt in by calling `Catalog.enable_batch_completion()`
+on its dedicated catalog. This checks and upgrades the supported catalog from
+schema version 1 to 2 in a transaction. Opening a version 1 catalog leaves
+its schema unchanged. Existing catalog calls also work after the upgrade
+with a version 2-aware package.
+
+Call `Catalog.complete_batch(actor, batch, documents, operation_id=...,
+area_key=..., binding_digest=..., confirm_only=..., before_commit=...)`.
+Use an existing `BatchArchive` with every physical page assigned. Pending
+and excluded pages are outside this completion contract. Pass a tuple of
+`(approval_id, expected_transfer_job, year, supplier)` for the approved
+outputs. Approval and operation IDs use 32 lowercase hexadecimal characters.
+Transfer job IDs, the area key and the binding digest use 64. The caller
+supplies the canonical area key and the digest of its stable authorized
+operation binding.
+
+Hold the application's area lease, active approval and authorization boundary
+through the call. Catalog checks the same `register` action for each expected
+output. Archive verifies the completed transfer journals, page origins and
+target identities under the transfer locks, then compares the exact source's
+catalog set. The callback takes no arguments and runs immediately before the
+SQLite commit, after final Archive checks. Raise on lost authority or a changed
+binding. Every caller that can change the active operation or its rights must
+participate in the application's coordination.
+
+The return value is an opaque receipt ID. The initial operation can create
+one receipt per area and operation ID. An exact retry returns that receipt.
+Use `confirm_only=True` to confirm an existing receipt after restart. Each
+retry requires live approvals. Confirming a batch leaves the original and the
+published outputs in place. It performs no transfer and grants no removal
+authority.
+
+Use the [local test setup](../CONTRIBUTING.md#check-the-pilot) with
+`python -B -m unittest discover -s tests -p test_batch_completion.py`.
+
 ## Compare exact and similar contents
 
 For exact grouping the catalog uses equal recorded digest and byte size to

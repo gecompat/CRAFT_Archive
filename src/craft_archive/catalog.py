@@ -1,6 +1,6 @@
 """Private, metadata-only catalog for explicitly registered archive placements."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 import json
 import os
@@ -72,6 +72,11 @@ class _Conflict(Exception):
     pass
 
 
+class _CompletionUnavailable(_Unavailable):
+    def __init__(self, reason):
+        self.reason = reason
+
+
 def _encode(occurrence):
     data = asdict(occurrence)
     data["entry"]["path"] = str(occurrence.entry.path)
@@ -108,6 +113,39 @@ CREATE TABLE proposals (
     UNIQUE(left_key, right_key, left_state, right_state)
 );
 """
+
+_COMPLETION_SCHEMA = """
+CREATE TABLE batch_completions (
+    area_key TEXT NOT NULL, operation_id TEXT NOT NULL,
+    binding_digest TEXT NOT NULL, evidence_digest TEXT NOT NULL,
+    receipt TEXT NOT NULL UNIQUE,
+    PRIMARY KEY (area_key, operation_id)
+)
+"""
+
+
+def _hex_id(value, size):
+    return type(value) is str and len(value) == size and re.fullmatch(r"[0-9a-f]+", value)
+
+
+def _completion_inputs(documents, operation_id, area_key, binding_digest, confirm_only, before_commit):
+    if (not _hex_id(operation_id, 32) or not _hex_id(area_key, 64)
+            or not _hex_id(binding_digest, 64) or type(confirm_only) is not bool
+            or not callable(before_commit) or type(documents) is not tuple or not documents):
+        raise _Unavailable
+    fields = {}
+    jobs = set()
+    for row in documents:
+        if type(row) is not tuple or len(row) != 4:
+            raise _Unavailable
+        approval_id, job, year, supplier = row
+        if (not _hex_id(approval_id, 32) or not _hex_id(job, 64)
+                or approval_id in fields or job in jobs
+                or type(year) is not str or type(supplier) is not str):
+            raise _Unavailable
+        fields[approval_id] = (job, year, supplier)
+        jobs.add(job)
+    return fields
 
 
 class Catalog:
@@ -149,9 +187,11 @@ class Catalog:
                                  (str(root), *map(str, identity)))
                 self._db.execute("PRAGMA user_version=1")
                 self._db.commit()
-            elif version != 1 or self._db.execute("SELECT * FROM catalog_scope").fetchall() != [
+            elif version not in (1, 2) or self._db.execute("SELECT * FROM catalog_scope").fetchall() != [
                     (str(root), *map(str, identity))]:
                 raise _Conflict
+            elif version == 2:
+                self._check_completion_schema(version)
             self._root_identity = identity
         except (_Conflict, sqlite3.Error, OSError, TypeError, ValueError, AttributeError):
             if self._db is not None:
@@ -185,6 +225,9 @@ class Catalog:
     def _failures(self, operation, *, unconfirmed="catalog_unconfirmed"):
         try:
             yield
+        except _CompletionUnavailable as error:
+            raise ArchiveUnavailable(notice(operation, error.reason, self._diagnostics,
+                                            stage="verification")) from None
         except _Unavailable:
             raise ArchiveUnavailable(notice(operation, "unavailable", self._diagnostics,
                                             stage="admission")) from None
@@ -278,6 +321,119 @@ class Catalog:
             except transfer.CopyError:
                 raise self._error("register_batch_document", "handoff_unverified",
                                   stage="verify_placement") from None
+
+    def _check_completion_schema(self, version):
+        if version not in (1, 2):
+            raise _Conflict
+        expected = _SCHEMA if version == 1 else _SCHEMA + _COMPLETION_SCHEMA
+        statements = self._db.execute(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
+        ).fetchall()
+        if {" ".join(sql.split()) for sql, in statements} != {
+                " ".join(sql.split()) for sql in expected.split(";") if sql.strip()}:
+            raise _Conflict
+
+    def enable_batch_completion(self):
+        """Explicitly enable completion on the supported local catalog schema."""
+        with self._request("enable_batch_completion", write=True):
+            version, = self._db.execute("PRAGMA user_version").fetchone()
+            self._check_completion_schema(version)
+            if (self._db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+                    or self._db.execute("PRAGMA foreign_key_check").fetchone() is not None
+                    or self._db.execute("SELECT * FROM catalog_scope").fetchall() != [
+                        (str(self._root), *map(str, transfer._directory(self._root)))]):
+                raise _Conflict
+            if version == 1:
+                self._db.execute(_COMPLETION_SCHEMA)
+                self._db.execute("PRAGMA user_version=2")
+
+    def complete_batch(self, actor, batch, documents, *, operation_id, area_key, binding_digest,
+                       confirm_only, before_commit):
+        """Confirm the full registered partition under the caller's live area lease."""
+        operation = "complete_batch"
+        with self._failures(operation, unconfirmed="completion_unconfirmed"), ExitStack() as locks:
+            if type(batch) is not BatchArchive:
+                raise _Unavailable
+            fields = _completion_inputs(documents, operation_id, area_key, binding_digest,
+                                        confirm_only, before_commit)
+            try:
+                pages, layout, approvals = batch._completion_documents(actor, tuple(fields))
+                items, checks = [], []
+                for approval in approvals:
+                    job, year, supplier = fields[approval.approval_id]
+                    proof, confirm = locks.enter_context(
+                        batch._confirmed_document(actor, approval.approval_id, expected=approval))
+                    if proof.job != job:
+                        raise _CompletionUnavailable("completion_evidence")
+                    origin = Provenance(proof.source.key, proof.source.revision, proof.physical_pages)
+                    items.append(self._registration(proof.placement, proof.job, origin, year, supplier))
+                    checks.append(confirm)
+                self._admit_completion(actor, items)
+                for item in items:
+                    self._path(item.entry)
+            except PermissionError:
+                raise _Unavailable from None
+            except transfer.CopyError:
+                raise _CompletionUnavailable("completion_evidence") from None
+
+            source = approvals[0].source
+            expected = [(item.entry.key, item.job, str(item.entry.path).casefold(), _encode(item),
+                         item.entry.revision, item.entry.stamp[2]) for item in items]
+            source_data = asdict(source)
+            source_data["path"] = str(source.path)
+            evidence_digest = transfer._key([source_data, [asdict(page) for page in pages],
+                                             asdict(layout), sorted(expected)])
+            with self._transaction(write=True):
+                if self._db.execute("PRAGMA user_version").fetchone() != (2,):
+                    raise self._error(operation, "completion_disabled", stage="catalog")
+                rows = self._db.execute("""
+                    SELECT o.key, o.job, o.location, o.metadata, c.digest, c.size
+                    FROM occurrences AS o LEFT JOIN contents AS c ON c.id=o.content
+                    WHERE json_extract(o.metadata,'$.provenance.source')=?
+                """, (source.key,)).fetchall()
+                if sorted(rows) != sorted(expected):
+                    raise _CompletionUnavailable("completion_coverage")
+                receipt = self._completion_receipt(area_key, operation_id, binding_digest,
+                                                   evidence_digest, confirm_only)
+                self._completion_commit_check(actor, items, checks, before_commit)
+                return receipt
+
+    def _admit_completion(self, actor, items):
+        for item in items:
+            self._admit(actor, ("register",), item)
+
+    def _completion_receipt(self, area_key, operation_id, binding_digest, evidence_digest, confirm_only):
+        row = self._db.execute("""
+            SELECT binding_digest, evidence_digest, receipt FROM batch_completions
+            WHERE area_key=? AND operation_id=?
+        """, (area_key, operation_id)).fetchone()
+        if row is not None:
+            if row[:2] != (binding_digest, evidence_digest) or not _hex_id(row[2], 32):
+                raise _CompletionUnavailable("completion_receipt")
+            return row[2]
+        if confirm_only:
+            raise _CompletionUnavailable("completion_receipt")
+        receipt = uuid4().hex
+        self._db.execute("INSERT INTO batch_completions VALUES (?, ?, ?, ?, ?)",
+                         (area_key, operation_id, binding_digest, evidence_digest, receipt))
+        return receipt
+
+    def _completion_commit_check(self, actor, items, checks, before_commit):
+        try:
+            for confirm in checks:
+                confirm()
+        except PermissionError:
+            raise _Unavailable from None
+        except transfer.CopyError:
+            raise _CompletionUnavailable("completion_evidence") from None
+        self._admit_completion(actor, items)
+        try:
+            if before_commit() is False:
+                raise PermissionError
+        except PermissionError:
+            raise _Unavailable from None
+        except Exception:
+            raise self._error("complete_batch", "completion_unconfirmed", stage="commit_check") from None
 
     @staticmethod
     def _registration(placement, job, provenance, year, supplier):
