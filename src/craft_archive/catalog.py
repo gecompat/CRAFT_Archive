@@ -123,6 +123,21 @@ CREATE TABLE batch_completions (
 )
 """
 
+_EXCEPTION_SCHEMA = """
+CREATE TABLE manual_exceptions (
+    occurrence_key TEXT NOT NULL PRIMARY KEY REFERENCES occurrences(key),
+    operation_id TEXT NOT NULL UNIQUE,
+    actor TEXT NOT NULL,
+    occurrence_digest TEXT NOT NULL,
+    receipt TEXT NOT NULL UNIQUE
+)
+"""
+
+_COMPLETION_UPGRADES = {1: 2, 3: 4}
+_EXCEPTION_UPGRADES = {1: 3, 2: 4}
+_SCHEMA_EXTENSIONS = {1: (), 2: (_COMPLETION_SCHEMA,), 3: (_EXCEPTION_SCHEMA,),
+                      4: (_COMPLETION_SCHEMA, _EXCEPTION_SCHEMA)}
+
 
 def _hex_id(value, size):
     return type(value) is str and len(value) == size and re.fullmatch(r"[0-9a-f]+", value)
@@ -202,11 +217,11 @@ class Catalog:
                                  (str(root), *map(str, identity)))
                 self._db.execute("PRAGMA user_version=1")
                 self._db.commit()
-            elif version not in (1, 2) or self._db.execute("SELECT * FROM catalog_scope").fetchall() != [
+            elif version not in _SCHEMA_EXTENSIONS or self._db.execute("SELECT * FROM catalog_scope").fetchall() != [
                     (str(root), *map(str, identity))]:
                 raise _Conflict
-            elif version == 2 or read_only:
-                self._check_completion_schema(version)
+            elif version != 1 or read_only:
+                self._check_schema(version)
             self._root_identity = identity
             if read_only:
                 self._verify_snapshot()
@@ -380,30 +395,37 @@ class Catalog:
                 raise self._error("register_batch_document", "handoff_unverified",
                                   stage="verify_placement") from None
 
-    def _check_completion_schema(self, version):
-        if version not in (1, 2):
+    def _check_schema(self, version):
+        if version not in _SCHEMA_EXTENSIONS:
             raise _Conflict
-        expected = _SCHEMA if version == 1 else _SCHEMA + _COMPLETION_SCHEMA
+        expected = (_SCHEMA, *_SCHEMA_EXTENSIONS[version])
         statements = self._db.execute(
             "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
         ).fetchall()
         if {" ".join(sql.split()) for sql, in statements} != {
-                " ".join(sql.split()) for sql in expected.split(";") if sql.strip()}:
+                " ".join(sql.split()) for schema in expected for sql in schema.split(";") if sql.strip()}:
             raise _Conflict
 
     def enable_batch_completion(self):
         """Explicitly enable completion on the supported local catalog schema."""
-        with self._request("enable_batch_completion", write=True):
+        self._enable_feature("enable_batch_completion", _COMPLETION_SCHEMA, _COMPLETION_UPGRADES)
+
+    def enable_manual_exceptions(self):
+        """Enable confirmed exceptions on a separately authorized local catalog."""
+        self._enable_feature("enable_manual_exceptions", _EXCEPTION_SCHEMA, _EXCEPTION_UPGRADES)
+
+    def _enable_feature(self, operation, schema, upgrades):
+        with self._request(operation, write=True):
             version, = self._db.execute("PRAGMA user_version").fetchone()
-            self._check_completion_schema(version)
+            self._check_schema(version)
             if (self._db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
                     or self._db.execute("PRAGMA foreign_key_check").fetchone() is not None
                     or self._db.execute("SELECT * FROM catalog_scope").fetchall() != [
                         (str(self._root), *map(str, transfer._directory(self._root)))]):
                 raise _Conflict
-            if version == 1:
-                self._db.execute(_COMPLETION_SCHEMA)
-                self._db.execute("PRAGMA user_version=2")
+            if version in upgrades:
+                self._db.execute(schema)
+                self._db.execute(f"PRAGMA user_version={upgrades[version]}")
 
     def complete_batch(self, actor, batch, documents, *, operation_id, area_key, binding_digest,
                        confirm_only, before_commit):
@@ -442,7 +464,8 @@ class Catalog:
             evidence_digest = transfer._key([source_data, [asdict(page) for page in pages],
                                              asdict(layout), sorted(expected)])
             with self._transaction(write=True):
-                if self._db.execute("PRAGMA user_version").fetchone() != (2,):
+                version, = self._db.execute("PRAGMA user_version").fetchone()
+                if _COMPLETION_SCHEMA not in _SCHEMA_EXTENSIONS[version]:
                     raise self._error(operation, "completion_disabled", stage="catalog")
                 rows = self._db.execute("""
                     SELECT o.key, o.job, o.location, o.metadata, c.digest, c.size
@@ -492,6 +515,84 @@ class Catalog:
             raise _Unavailable from None
         except Exception:
             raise self._error("complete_batch", "completion_unconfirmed", stage="commit_check") from None
+
+    def confirm_manual_exception(self, actor, batch, approval_id, *, key, operation_id, before_commit,
+                                 confirm_only=False):
+        """Confirm one exception for an already filed batch output and return its opaque receipt.
+
+        Hold the application's exclusive area lease through the call. The final
+        callback must confirm the exact current approval under an authority
+        lease held through return. An exact replay still needs current rights
+        and the original transfer proof. A status check never inserts a row.
+        """
+        operation = "confirm_manual_exception"
+        actions = ("read", operation)
+        with self._failures(operation):
+            if (type(batch) is not BatchArchive or not _hex_id(approval_id, 32)
+                    or not _hex_id(operation_id, 32) or operation_id == "0" * 32
+                    or type(confirm_only) is not bool or not callable(before_commit)):
+                raise _Unavailable
+            with self._transaction(write=False):
+                initial = self._fetch(key)
+                self._admit(actor, actions, initial)
+                if not self._manual_exceptions_enabled():
+                    raise _Unavailable
+            commit_attempted = False
+            try:
+                with batch._confirmed_document(actor, approval_id, existing_lock=True) as (proof, confirm):
+                    with self._transaction(write=not confirm_only):
+                        item = self._fetch(key)
+                        self._admit(actor, actions, item)
+                        origin = Provenance(proof.source.key, proof.source.revision, proof.physical_pages)
+                        placement = self._registration(proof.placement, proof.job, origin,
+                                                       item.entry.year, item.entry.supplier)
+                        registration = _encode(item)
+                        if registration != _encode(initial) or registration != _encode(placement):
+                            raise _Unavailable
+                        self._path(item.entry)
+                        identity = (key, operation_id, actor, transfer._key(registration))
+                        receipt = self._manual_receipt(identity, confirm_only)
+                        confirm()
+                        self._admit(actor, actions, item)
+                        try:
+                            approved = before_commit()
+                        except PermissionError:
+                            raise _Unavailable from None
+                        except Exception:
+                            raise self._error(operation, "catalog_unconfirmed", stage="commit_check") from None
+                        if approved is not True:
+                            raise _Unavailable
+                        commit_attempted = not confirm_only
+                        return receipt
+            except (PermissionError, transfer.CopyError):
+                if commit_attempted:
+                    raise self._error(operation, "catalog_unconfirmed", stage="commit") from None
+                raise _Unavailable from None
+
+    def manual_exceptions_enabled(self):
+        """Report whether this catalog snapshot has explicitly opted in."""
+        with self._request("manual_exceptions_enabled"):
+            return self._manual_exceptions_enabled()
+
+    def _manual_exceptions_enabled(self):
+        version, = self._db.execute("PRAGMA user_version").fetchone()
+        return _EXCEPTION_SCHEMA in _SCHEMA_EXTENSIONS[version]
+
+    def _manual_receipt(self, identity, confirm_only):
+        key, operation_id = identity[:2]
+        rows = self._db.execute("""
+            SELECT occurrence_key, operation_id, actor, occurrence_digest, receipt
+            FROM manual_exceptions WHERE occurrence_key=? OR operation_id=?
+        """, (key, operation_id)).fetchall()
+        if rows:
+            if len(rows) != 1 or rows[0][:-1] != identity or not _hex_id(rows[0][-1], 32):
+                raise _Unavailable
+            return rows[0][-1]
+        if confirm_only:
+            raise _Unavailable
+        receipt = uuid4().hex
+        self._db.execute("INSERT INTO manual_exceptions VALUES (?, ?, ?, ?, ?)", (*identity, receipt))
+        return receipt
 
     @staticmethod
     def _registration(placement, job, provenance, year, supplier):
@@ -555,13 +656,15 @@ class Catalog:
                     results.append(item.entry)
             return tuple(results)
 
-    def inventory_area(self, actor, *, authorize_area):
+    def inventory_area(self, actor, *, authorize_area, include_manual_exceptions=False):
         """Return readable occurrences in this catalog's bound archive root.
 
         The trusted authorize_area(actor, catalog, root) callback must confirm the
         same current authorization for this request before and after the read.
         The existing occurrence callback must use that authorization and return
         an explicit boolean for each read decision.
+        Manual exceptions affect only the explicitly requested preview
+        projection. The authorization callback still sees the original row.
         """
         operation = "read_area_inventory"
 
@@ -575,12 +678,21 @@ class Catalog:
                 raise _Unavailable
 
         with self._failures(operation):
-            if type(actor) is not str or not actor.strip() or not callable(authorize_area):
+            if (type(actor) is not str or not actor.strip() or not callable(authorize_area)
+                    or type(include_manual_exceptions) is not bool):
                 raise _Unavailable
             confirm_scope()
             with self._transaction(write=False):
                 results = []
-                for key, raw in self._db.execute("SELECT key, metadata FROM occurrences ORDER BY key"):
+                if include_manual_exceptions and self._manual_exceptions_enabled():
+                    rows = self._db.execute("""
+                        SELECT o.key, o.metadata, e.occurrence_digest, e.receipt
+                        FROM occurrences AS o LEFT JOIN manual_exceptions AS e ON e.occurrence_key=o.key
+                        ORDER BY o.key
+                    """)
+                else:
+                    rows = self._db.execute("SELECT key, metadata, NULL, NULL FROM occurrences ORDER BY key")
+                for key, raw, exception, receipt in rows:
                     item = _decode(raw)
                     try:
                         allowed = self._authorize(actor, ("read",), (item,))
@@ -595,6 +707,11 @@ class Catalog:
                         transfer._safe_path(entry.path)
                         if key != entry.key or self._root not in entry.path.parents:
                             raise self._error(operation, "catalog_unconfirmed", stage="verification")
+                        if exception is not None:
+                            if exception != transfer._key(_encode(item)) or not _hex_id(receipt, 32):
+                                raise _Conflict
+                            self._verify(entry)
+                            entry = replace(entry, manual=True)
                         results.append(entry)
                 confirm_scope()
                 return tuple(results)

@@ -165,6 +165,50 @@ authority.
 Use the [local test setup](../CONTRIBUTING.md#check-the-pilot) with
 `python -B -m unittest discover -s tests -p test_batch_completion.py`.
 
+## Confirm a manual exception for a retained batch output
+
+Use a private catalog designated for this workflow. The trusted operator
+explicitly calls `enable_manual_exceptions()` once under the application's
+exclusive area lease. It adds a receipt table in the same SQLite database.
+Schema 3 enables exceptions alone. Schema 4 also supports batch completion.
+The two features can be enabled in either order. Catalogs on schema 1 or 2
+remain unchanged until opt-in. Opening an opted-in catalog requires a
+version of Archive that supports its schema.
+
+Call `confirm_manual_exception(actor, batch, approval_id, key=...,
+operation_id=..., before_commit=...)` for a registered output. The caller
+supplies the existing approval of the exact completed batch document and
+a stable 32-character lowercase hexadecimal operation ID from the human
+confirmation. The catalog matches the retained source and page references,
+transfer job, registered occurrence, verified output location and file
+identity. It requires the existing whole-file inspection and copying
+rights, plus current `read` and `confirm_manual_exception` rights on the
+original occurrence. It holds the transfer's existing lock and the catalog
+transaction through confirmation.
+
+Keep the area lease through return. The final `before_commit` callback must
+return exactly `True` only for the current approved actor, operation,
+occurrence and authority generation. Hold that authority decision through
+commit. An exact retry or `confirm_only=True` returns the same opaque
+receipt under current rights. A status check never creates an exception.
+Retain the original operation ID for an uncertain response. A fresh batch
+approval after restart must verify the exact same original transfer job and
+occurrence. The operation changes neither the registered occurrence nor its files.
+
+For a rule preview, call `inventory_area(..., include_manual_exceptions=True)`.
+The normal read decision still sees the exact registered occurrence. Only
+authorized results project a bound exception as `Entry.manual`. Default
+inventory and registration replays keep their existing results. A changed
+file or occurrence invalidates the exception's evidence for preview.
+
+This workflow depends on the retained batch source and original completed
+transfer journal. Single-file placements and batch outputs after source
+closure need a separately confirmed, read-only provenance contract. Before
+adding moves to an opted-in area, the application must use the same area
+lease and recheck the effective exception state immediately before physical
+relocation. The catalog update after relocation is too late to serve as
+that guard.
+
 ## Compare exact and similar contents
 
 For exact grouping the catalog uses equal recorded digest and byte size to

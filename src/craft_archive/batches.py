@@ -159,7 +159,7 @@ class BatchArchive:
                                  approval.rule, approval.target, approval.revision, stamp)
 
     @contextmanager
-    def _confirmed_document(self, actor, approval_id, *, expected=None):
+    def _confirmed_document(self, actor, approval_id, *, expected=None, existing_lock=False):
         """Check the existing deposit without publishing or resuming a transfer."""
         with ExitStack() as locks:
             with transfer._errors():
@@ -190,7 +190,9 @@ class BatchArchive:
                     transfer._require(transfer._single(plan.destination) == target)
                     return target
 
-                locks.enter_context(transfer._lock(plan))
+                lock = (transfer._read_only_file_lock(transfer._journal(plan).with_suffix(".lock"))
+                        if existing_lock else transfer._lock(plan))
+                locks.enter_context(lock)
                 stamp = verified_stamp()
                 evidence = _ConfirmedDocument(self._placement(approved, stamp), plan.operation_id,
                                               self._source, origins)

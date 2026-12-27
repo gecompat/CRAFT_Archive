@@ -161,6 +161,45 @@ class BatchCompletionTests(unittest.TestCase):
             self.assertEqual(self.sql("PRAGMA user_version"), [(1,)])
             self.assertFalse(self.sql("SELECT name FROM sqlite_master WHERE name='batch_completions'"))
 
+    def test_manual_exception_opt_in_preserves_batch_completion_in_both_upgrade_orders(self):
+        documents = self.documents()
+        with self.catalog() as catalog:
+            catalog.enable_batch_completion()
+            self.register(catalog)
+            receipt = self.complete(catalog, documents)
+            self.assertFalse(catalog.manual_exceptions_enabled())
+            catalog.enable_manual_exceptions()
+        with self.catalog() as catalog:
+            self.assertTrue(catalog.manual_exceptions_enabled())
+            self.assertEqual(self.complete(catalog, documents, confirm_only=True), receipt)
+            self.assertEqual(self.receipts()[0][-1], receipt)
+        self.assertEqual(self.sql("PRAGMA user_version"), [(4,)])
+        with Catalog(self.db, self.root, authorize=lambda actor, *_: actor == "operator") as catalog:
+            ids = tuple(self.approvals)
+            entries = tuple(catalog.register_batch_document("operator", self.batch, approval,
+                                                            year="2025", supplier="vendor") for approval in ids)
+            operation = uuid4().hex
+            catalog.confirm_manual_exception("operator", self.batch, ids[0], key=entries[0].key,
+                                             operation_id=operation, before_commit=lambda: True)
+            with self.assertRaises(ArchiveUnavailable):
+                catalog.confirm_manual_exception("operator", self.batch, ids[1], key=entries[1].key,
+                    operation_id=operation, before_commit=lambda: self.fail("different occurrence for this operation"))
+            self.assertEqual(self.sql("SELECT occurrence_key FROM manual_exceptions"), [(entries[0].key,)])
+
+        self.db = self.db.with_name("exception-first.sqlite")
+        with self.catalog() as catalog:
+            catalog.enable_manual_exceptions()
+            self.assertEqual(self.sql("PRAGMA user_version"), [(3,)])
+            self.register(catalog)
+            with self.assertRaises(CatalogError):
+                self.complete(catalog, documents)
+            catalog.enable_batch_completion()
+            self.assertTrue(catalog.manual_exceptions_enabled())
+            receipt = self.complete(catalog, documents)
+        with self.catalog() as catalog:
+            self.assertEqual(self.complete(catalog, documents, confirm_only=True), receipt)
+        self.assertEqual(self.sql("PRAGMA user_version"), [(4,)])
+
     def test_missing_extra_and_hidden_occurrences_fail_without_disclosing_state(self):
         documents = self.documents()
         def broken_sink(_):

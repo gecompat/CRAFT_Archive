@@ -1,5 +1,6 @@
 """Exercise an approved batch-to-catalog handoff without starting a transfer."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -9,9 +10,10 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from craft_archive import transfer
+from craft_archive import reclassify, transfer
 from craft_archive.batches import BatchArchive, BatchSource, DocumentApproval
 from craft_archive.catalog import Catalog, CatalogError, PageReference
+from craft_archive.diagnostics import ArchiveUnavailable
 from craft_archive.scans import Page, ScanBatch
 
 
@@ -87,6 +89,133 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), self.payload)
         self.assertEqual(self.source.path.read_bytes(), self.original)
         self.assertEqual(list(self.root.iterdir()), [self.target])
+
+    def test_manual_exception_reconciles_exact_commit_without_changing_original_reads(self):
+        approval, placement = self.deposit()
+        operation = uuid4().hex
+        read_occurrences = []
+
+        def authorize(actor, actions, occurrences):
+            if actions == ("read",):
+                read_occurrences.extend(occurrences)
+            return self.catalog_rights(actor, actions, occurrences)
+
+        def confirm(catalog, *, status=False, original=approval):
+            return catalog.confirm_manual_exception("operator", self.batch, original, key=placement.key,
+                operation_id=operation, before_commit=lambda: True, confirm_only=status)
+
+        def inventory(catalog, *, project=False):
+            return catalog.inventory_area("operator", authorize_area=lambda *_: True,
+                                          include_manual_exceptions=project)
+
+        files = (self.source.path, self.target, *self.journal.iterdir())
+        stable = {path: (transfer._single(path), path.read_bytes()) for path in files}
+        with Catalog(self.db, self.root, authorize=authorize) as catalog:
+            initial = self.handoff(catalog, approval)
+            self.assertFalse(catalog.manual_exceptions_enabled())
+            self.assertEqual(inventory(catalog, project=True), (initial,))
+            with self.assertRaises(ArchiveUnavailable):
+                confirm(catalog)
+            catalog.enable_manual_exceptions()
+            catalog.enable_manual_exceptions()
+            with self.assertRaises(ArchiveUnavailable):
+                confirm(catalog, status=True)
+            transaction = catalog._transaction
+
+            @contextmanager
+            def lost_reply(*, write):
+                with transaction(write=write):
+                    yield
+                if write:
+                    raise PermissionError("synthetic commit acknowledgement lost")
+
+            with patch.object(catalog, "_transaction", lost_reply), self.assertRaises(CatalogError):
+                confirm(catalog)
+
+        self.restart_batch()
+        current_approval = self.approve()
+        with Catalog(self.db, self.root, authorize=authorize, read_only=True) as catalog:
+            self.assertTrue(catalog.manual_exceptions_enabled())
+            with self.assertRaises(ArchiveUnavailable):
+                confirm(catalog, status=True)
+            receipt = confirm(catalog, status=True, original=current_approval)
+            self.assertRegex(receipt, r"^[0-9a-f]{32}$")
+            self.assertEqual(catalog.inventory("operator", (placement.key,)), (initial,))
+            self.assertEqual(inventory(catalog), (initial,))
+            entries = inventory(catalog, project=True)
+            self.assertEqual(entries, (replace(initial, manual=True),))
+            reviews = reclassify.preview(entries, reclassify.Rule("revised", by_supplier=True), self.root,
+                                         self.journal, authorize=lambda *_: frozenset((placement.key,)))
+            self.assertEqual((reviews[0].status, reviews[0].move), ("manual", None))
+        self.assertTrue(read_occurrences)
+        self.assertTrue(all(item.entry == initial for item in read_occurrences))
+        with self.catalog() as catalog:
+            self.assertEqual(confirm(catalog, original=current_approval), receipt)
+            self.assertEqual(self.handoff(catalog, current_approval), initial)
+        self.assertEqual(set(files), {self.source.path, self.target, *self.journal.iterdir()})
+        self.assertEqual({path: (transfer._single(path), path.read_bytes()) for path in files}, stable)
+
+    def test_manual_exception_requires_current_rights_and_an_existing_transfer_lock(self):
+        approval, placement = self.deposit()
+        operation = uuid4().hex
+        actions = ("read", "confirm_manual_exception")
+        decisions = iter((True, True, False))
+
+        def authorize(actor, requested, occurrences):
+            if requested == actions and actor == "operator":
+                return next(decisions)
+            return self.catalog_rights(actor, requested, occurrences)
+
+        def confirm(catalog, *, actor="operator", key=placement.key, status=False, before_commit=lambda: True):
+            return catalog.confirm_manual_exception(actor, self.batch, approval, key=key, operation_id=operation,
+                                                    before_commit=before_commit, confirm_only=status)
+
+        with Catalog(self.db, self.root, authorize=authorize) as catalog:
+            initial = self.handoff(catalog, approval)
+            catalog.enable_manual_exceptions()
+            with self.assertRaises(ArchiveUnavailable) as revoked:
+                confirm(catalog, before_commit=lambda: self.fail("revoked right must stop before commit"))
+            with self.assertRaises(ArchiveUnavailable) as foreign:
+                confirm(catalog, actor="outsider")
+            with self.assertRaises(ArchiveUnavailable) as absent:
+                confirm(catalog, key="missing")
+            self.assertEqual(str(revoked.exception), str(foreign.exception))
+            self.assertEqual(str(revoked.exception), str(absent.exception))
+        with self.catalog() as catalog:
+            with self.assertRaises(ArchiveUnavailable):
+                confirm(catalog, before_commit=lambda: False)
+            with self.assertRaises(ArchiveUnavailable):
+                confirm(catalog, status=True)
+            lock, = self.journal.glob("*.lock")
+            with transfer._read_only_file_lock(lock), self.assertRaises(ArchiveUnavailable):
+                confirm(catalog)
+            lock.unlink()
+            with self.assertRaises(ArchiveUnavailable):
+                confirm(catalog)
+            self.assertFalse(lock.exists())
+            self.assertEqual(catalog.inventory_area("operator", authorize_area=lambda *_: True,
+                                                    include_manual_exceptions=True), (initial,))
+        self.assert_deposit(placement.stamp)
+
+    def test_manual_exception_rejects_proof_of_a_different_registered_location(self):
+        approval, original = self.deposit()
+        other = self.approve()
+        alternate = self.root / "other.txt"
+        self.approvals[other] = replace(self.approvals[other], target=alternate)
+        self.assertEqual(self.batch.store("operator", other).status, "stored")
+        with self.catalog() as catalog:
+            item = self.handoff(catalog, other)
+            catalog.enable_manual_exceptions()
+            with self.assertRaises(ArchiveUnavailable):
+                catalog.confirm_manual_exception("operator", self.batch, approval, key=item.key,
+                    operation_id=uuid4().hex, before_commit=lambda: self.fail("different filing"))
+            self.assertEqual(catalog.inventory_area("operator", authorize_area=lambda *_: True,
+                                                    include_manual_exceptions=True), (item,))
+        self.assertEqual(item.path, alternate)
+        self.assertEqual(alternate.read_bytes(), self.payload)
+        self.assertEqual(self.target.read_bytes(), self.payload)
+        self.assertEqual(transfer._single(self.target), original.stamp)
+        self.assertEqual(self.source.path.read_bytes(), self.original)
 
     def test_completed_journal_required_even_for_identical_existing_bytes(self):
         approval = self.approve()
