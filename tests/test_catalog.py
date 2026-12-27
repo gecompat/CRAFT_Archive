@@ -90,6 +90,132 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(shared_a.path.read_bytes(), data)
         self.assertEqual(shared_b.path.read_bytes(), data)
 
+    def test_area_inventory_feeds_preview_and_observes_current_rights(self):
+        grants = {"owner-a": {"one", "three"}, "owner-b": {"two"}, "empty-reader": set()}
+        one = self.archive("one", b"first fictional file")
+        two = self.archive("two", b"second fictional file", year="2024")
+        three = self.archive("three", b"third fictional file", year="2024")
+        for year in ("2024", "2025"):
+            (self.root / year / "vendor").mkdir()
+
+        def evidence():
+            return {path: (path.stat(), path.read_bytes())
+                    for path in (self.db, *self.inbox.iterdir(), *self.root.rglob("*.txt"),
+                                 *self.journal.iterdir())}
+
+        with self.open() as catalog:
+            a = self.register(catalog, one, "owner-a")
+            b = self.register(catalog, two, "owner-b", year="2024")
+            c = self.register(catalog, three, "owner-a", year="2024")
+            before = evidence()
+
+            def scope(actor, bound, root):
+                return actor in grants and bound is catalog and root == self.root
+
+            def read(actor, actions, occurrences):
+                return (actions == ("read",)
+                        and all(item.entry.key in grants[actor] for item in occurrences))
+
+            rule = reclassify.Rule("year-and-supplier", by_supplier=True)
+            with patch.object(catalog, "_authorize", side_effect=read):
+                with patch.object(transfer, "_open", side_effect=AssertionError("inventory opened a document")):
+                    entries = catalog.inventory_area("owner-a", authorize_area=scope)
+                self.assertEqual(entries, (a, c))
+                self.assertEqual(catalog.inventory_area("owner-b", authorize_area=scope), (b,))
+                self.assertEqual(catalog.inventory_area("empty-reader", authorize_area=scope), ())
+                preview = reclassify.preview(entries, rule, self.root, self.journal,
+                                             authorize=lambda *_: frozenset({"one", "three"}))
+                self.assertEqual(tuple(row.entry for row in preview), entries)
+                self.assertEqual(tuple(row.status for row in preview), ("proposed", "proposed"))
+                grants["owner-a"].remove("one")
+                self.assertEqual(catalog.inventory_area("owner-a", authorize_area=scope), (c,))
+                self.assertEqual(catalog.inventory_area("owner-b", authorize_area=scope), (b,))
+                self.assertEqual(catalog.inventory("owner-a", ("three", "absent", "one", "two")), (c,))
+            after = evidence()
+            self.assertEqual(before.keys(), after.keys())
+            for path, (identity, contents) in before.items():
+                actual, data = after[path]
+                self.assertEqual((identity.st_dev, identity.st_ino, identity.st_mtime_ns, contents),
+                                 (actual.st_dev, actual.st_ino, actual.st_mtime_ns, data))
+
+    def test_area_inventory_checks_catalog_binding_before_reading_rows(self):
+        one = self.archive("one", b"private fictional file")
+        with self.open() as catalog, Catalog(self.db.with_name("other.sqlite"), self.root,
+                                             authorize=self.authorize) as other:
+            entry = self.register(catalog, one, "owner-a")
+            statements = []
+            catalog._db.set_trace_callback(statements.append)
+            with self.assertRaises(PermissionError) as wrong_catalog:
+                catalog.inventory_area("owner-a", authorize_area=lambda _, bound, root:
+                                       bound is other and root == self.root)
+            with self.assertRaises(PermissionError) as no_grant:
+                catalog.inventory_area("owner-a", authorize_area=lambda *_: False)
+            self.assertEqual(str(wrong_catalog.exception), str(no_grant.exception))
+            self.assertEqual(statements, [])
+            self.assertEqual(catalog.inventory("owner-a", ("one",)), (entry,))
+
+    def test_area_inventory_refuses_changed_generation_and_uncertain_read(self):
+        one = self.archive("one", b"first fictional file")
+        two = self.archive("two", b"second fictional file")
+        generation = 1
+
+        def broken_sink(_):
+            raise RuntimeError("diagnostic receiver unavailable")
+
+        with self.open(broken_sink) as catalog:
+            self.register(catalog, one, "owner-a")
+            self.register(catalog, two, "owner-a")
+
+            def pinned_scope(actor, bound, root):
+                return actor == "owner-a" and bound is catalog and root == self.root and generation == 1
+
+            def revoke_while_reading(actor, actions, occurrences):
+                nonlocal generation
+                generation = 2
+                return self.authorize(actor, actions, occurrences)
+
+            with patch.object(catalog, "_authorize", side_effect=revoke_while_reading):
+                with self.assertRaises(PermissionError) as changed:
+                    catalog.inventory_area("owner-a", authorize_area=pinned_scope)
+            with self.assertRaises(PermissionError) as expired:
+                catalog.inventory_area("owner-a", authorize_area=pinned_scope)
+            self.assertEqual(str(changed.exception), str(expired.exception))
+
+            generation = 1
+            for uncertainty in (None, RuntimeError("private authorization details")):
+                with self.subTest(kind=type(uncertainty).__name__):
+                    with patch.object(catalog, "_authorize", side_effect=[True, uncertainty]):
+                        with self.assertRaises(CatalogError) as unconfirmed:
+                            catalog.inventory_area("owner-a", authorize_area=pinned_scope)
+                    reference = unconfirmed.exception.notice.reference
+                    self.assertIsNone(catalog.read_diagnostic("owner-a", reference))
+                    diagnostic = catalog.read_diagnostic("diagnostician", reference)
+                    self.assertEqual((diagnostic.operation, diagnostic.stage, diagnostic.cause),
+                                     ("read_area_inventory", "authorization", "unknown"))
+                    self.assertNotIn("private authorization details", repr(diagnostic))
+
+    def test_area_inventory_does_not_confirm_a_partial_corrupt_catalog(self):
+        one = self.archive("allowed", b"first fictional file")
+        two = self.archive("foreign", b"second fictional file")
+        with self.open() as catalog:
+            entry = self.register(catalog, one, "owner-a")
+            self.register(catalog, two, "owner-b")
+            with catalog._db:
+                catalog._db.execute("UPDATE occurrences SET metadata=? WHERE key=?", ("{", two.key))
+            before = self.db.read_bytes()
+
+            def scope(actor, bound, root):
+                return actor == "owner-a" and bound is catalog and root == self.root
+
+            with self.assertRaises(CatalogError) as incomplete:
+                catalog.inventory_area("owner-a", authorize_area=scope)
+            reference = incomplete.exception.notice.reference
+            diagnostic = catalog.read_diagnostic("diagnostician", reference)
+            self.assertEqual((diagnostic.operation, diagnostic.cause), ("read_area_inventory", "unknown"))
+            self.assertNotIn(two.key, repr(diagnostic))
+            self.assertEqual(self.db.read_bytes(), before)
+            self.assertEqual(catalog.inventory("owner-a", ("allowed",)), (entry,))
+
     def test_no_candidate_read_without_compare_and_later_explicit_recheck(self):
         one = self.archive("one", b"same fictional content")
         two = self.archive("two", b"same fictional content")

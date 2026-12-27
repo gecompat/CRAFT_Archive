@@ -70,6 +70,23 @@ its location. Page-limited readers use the separate scan review interface.
   `resolve(actor, reference)` checks the current `read` right and the exact
   file before returning its location. `origins(actor, reference)` requires
   a separate `provenance` right and returns the original page mapping.
+- `inventory_area(actor, authorize_area=check_scope)` reads all registered
+  occurrences the actor can read from one bound local catalog. No occurrence
+  keys are required. The trusted `check_scope(actor, catalog, root)` callback
+  must explicitly authorize enumeration for the exact catalog instance and
+  archive root under the same current rights generation before and after the
+  read. A `read` grant alone cannot authorize enumeration. The existing
+  occurrence callback must evaluate each row under that same generation and
+  return exactly `True` for access or `False` for denial. Report an
+  indeterminate decision by raising an error so the request stops without
+  returning an incomplete inventory. An unreadable record in this protected
+  catalog also prevents confirmation of the inventory. A valid request with no
+  readable occurrences returns an empty tuple. The result contains only readable
+  entries, ordered by key, and the operation performs no filesystem discovery.
+  The caller can pass those entries directly to
+  [rule preview](RECLASSIFY.md). It protects the scope and rights generation
+  through delivery and separately authorizes inspection and target
+  observation. The inventory describes registered placements only.
 - After an independently authorized [move or return](RECLASSIFY.md), pass
   the reviewed `Move` and confirmed `Receipt` to `apply_move(actor, move, receipt)`.
   This requires `read` and distinct `update_location` permission. It verifies
