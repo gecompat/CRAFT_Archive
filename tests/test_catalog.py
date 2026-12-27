@@ -67,6 +67,71 @@ class CatalogTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as db:
             return dict(db.execute("SELECT key, content FROM occurrences"))
 
+    def test_read_only_area_lock_excludes_writer_and_preserves_catalog_and_source(self):
+        source = self.inbox / "paper"
+        placement = self.archive(source.name, b"Synthetic archived page")
+        with self.open() as catalog:
+            self.register(catalog, placement, source.name)
+        lock = self.journal / "catalog-area.lock"
+        lock.touch()
+        home = self.root.parent
+        before = {path: (path.stat().st_ino, path.read_bytes()) for path in home.rglob("*") if path.is_file()}
+
+        child = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from craft_archive import transfer
+path = Path(sys.argv[2])
+try:
+    manager = (transfer._read_only_file_lock(path) if sys.argv[3] == 'read'
+               else transfer._file_lock(path, create=False))
+    with manager:
+        pass
+except transfer.CopyError:
+    sys.exit(17)
+"""
+
+        def claim(mode):
+            package = Path(transfer.__file__).resolve().parents[1]
+            result = subprocess.run([sys.executable, "-IB", "-c", child, str(package), str(lock), mode],
+                                    timeout=10, capture_output=True)
+            self.assertEqual((result.stdout, result.stderr), (b"", b""))
+            return result.returncode
+
+        with transfer._file_lock(lock, create=False):
+            self.assertEqual(claim("read"), 17)
+        with transfer._read_only_file_lock(lock):
+            self.assertEqual(claim("write"), 17)
+            with Catalog(self.db, self.root, authorize=self.authorize, read_only=True) as catalog:
+                entries = catalog.inventory_area(source.name, authorize_area=lambda *_: True)
+                self.assertEqual([entry.path for entry in entries], [placement.path])
+                catalog.verify_snapshot()
+        self.assertEqual(claim("write"), 0)
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in home.rglob("*") if path.is_file()},
+                         before)
+
+    def test_read_only_area_lock_neither_creates_nor_accepts_replaced_file(self):
+        lock = self.journal / "catalog-area.lock"
+        with self.assertRaises(transfer.CopyError), transfer._read_only_file_lock(lock):
+            self.fail("A missing lock was created")
+        self.assertFalse(lock.exists())
+        lock.write_bytes(b"synthetic lock")
+        saved = self.journal / "prior.lock"
+        opened = transfer._open
+
+        def replace_before_open(path, mode):
+            self.assertEqual((path, mode), (lock, "rb"))
+            lock.rename(saved)
+            lock.write_bytes(saved.read_bytes())
+            return opened(path, mode)
+
+        with (patch.object(transfer, "_open", replace_before_open), self.assertRaises(transfer.CopyError),
+              transfer._read_only_file_lock(lock)):
+            self.fail("A replacement entered the lock")
+        self.assertFalse(lock.samefile(saved))
+        self.assertEqual(lock.read_bytes(), saved.read_bytes())
+
     def test_read_only_catalog_requires_existing_clean_rollback_database(self):
         def reader():
             return Catalog(self.db, self.root, authorize=self.authorize, read_only=True)

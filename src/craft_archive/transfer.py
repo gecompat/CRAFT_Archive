@@ -255,17 +255,42 @@ def _file_lock(path, *, create=True):
         _single(path)
     with _open(path, "a+b" if create else "r+b") as lock:
         _require(_descriptor(lock) == _single(path))
-        lock.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise CopyError("Another worker may be active. Reconcile before retrying.") from None
+        _acquire_exclusive(lock)
         yield
+
+
+@contextmanager
+def _read_only_file_lock(path):
+    """Take the same exclusive lock on an existing file opened read-only."""
+    _safe_path(path)
+    parent = _directory(path.parent)
+    expected = _single(path)
+
+    def verify(lock):
+        _require(_directory(path.parent) == parent and _descriptor(lock) == expected
+                 and _single(path) == expected)
+
+    with _open(path, "rb") as lock:
+        verify(lock)
+        _acquire_exclusive(lock)
+        verify(lock)
+        try:
+            yield
+        finally:
+            verify(lock)
+
+
+def _acquire_exclusive(lock):
+    lock.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise CopyError("Another worker may be active. Reconcile before retrying.") from None
 
 
 def _save(plan, previous, phase, stamp, integrity):
