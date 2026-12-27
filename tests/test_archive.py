@@ -79,6 +79,47 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), self.original)
         self.assertEqual(self.target.read_bytes(), self.corrected)
 
+    def test_retained_correction_reconciles_after_lost_confirmation(self):
+        self.assign(keep=True, corrected=self.corrected)
+        preview = self.prepare(self.corrected)
+        original_stamp = transfer._single(self.source)
+        verify_target = archive._verified_target
+
+        def lose_confirmation(plan, integrity):
+            verify_target(plan, integrity)
+            self.assertEqual(transfer._record(plan)["phase"], "complete")
+            raise OSError("lost confirmation")
+
+        def inventory():
+            return {path: (transfer._single(path), path.read_bytes())
+                    for path in (self.source, *self.target.parent.iterdir(), *self.journal.iterdir())}
+
+        with patch.object(archive, "_try_remove") as remove:
+            with patch.object(archive, "_verified_target", lose_confirmation):
+                uncertain = self.intake.execute("operator", preview)
+            self.assertEqual((uncertain.status, uncertain.reason), ("review", "reconcile_storage"))
+            self.assertIsNone(uncertain.placement)
+            self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+            self.assertEqual(transfer._single(self.source), original_stamp)
+            self.assertEqual(self.source.read_bytes(), self.original)
+            self.assertEqual(self.target.read_bytes(), self.corrected)
+            completed = inventory()
+
+            with patch.object(transfer, "_publish") as publish:
+                with self.assertRaises(PermissionError):
+                    self.start().resume_archive("reader", preview.approval_id)
+                self.assertEqual(inventory(), completed)
+                result = self.resume(preview)
+                self.assertEqual((result.status, result.reason), ("retained", "requested_retention"))
+                self.assertEqual(result.operation_id, uncertain.operation_id)
+                self.assertEqual(result.placement, archive.Placement(
+                    self.item.key, self.item.rule, self.target, self.item.corrected_revision,
+                    completed[self.target][0]))
+                self.assertEqual(self.resume(preview), result)
+            publish.assert_not_called()
+        remove.assert_not_called()
+        self.assertEqual(inventory(), completed)
+
     def test_protected_shared_needed_and_unconfirmed_sources_stay(self):
         self.assign()
         preview = self.prepare()
