@@ -4,6 +4,8 @@ from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -64,6 +66,85 @@ class CatalogTests(unittest.TestCase):
         # Private white-box evidence. No public catalog response exposes group IDs or counts.
         with closing(sqlite3.connect(self.db)) as db:
             return dict(db.execute("SELECT key, content FROM occurrences"))
+
+    def test_read_only_catalog_requires_existing_clean_rollback_database(self):
+        def reader():
+            return Catalog(self.db, self.root, authorize=self.authorize, read_only=True)
+
+        with self.assertRaises(CatalogError):
+            reader()
+        self.assertFalse(self.db.exists())
+        self.db.touch()
+        with self.assertRaises(CatalogError):
+            reader()
+        self.assertEqual(self.db.read_bytes(), b"")
+        self.db.unlink()
+
+        with self.open():
+            pass
+        journal = self.db.with_name(self.db.name + "-journal")
+        crash = (
+            "import os, sqlite3, sys;"
+            " db=sqlite3.connect(sys.argv[1]);"
+            " db.execute('PRAGMA synchronous=FULL');"
+            " db.execute('PRAGMA cache_size=2');"
+            " db.execute('BEGIN IMMEDIATE');"
+            " db.execute('UPDATE catalog_scope SET root=?', ('pending-' + 'x'*500000,));"
+            " os._exit(73)"
+        )
+        child = subprocess.run([sys.executable, "-IB", "-c", crash, str(self.db)], timeout=15, check=False)
+        self.assertEqual(child.returncode, 73)
+        before = self.db.read_bytes(), self.db.stat().st_ino, journal.read_bytes()
+        self.assertGreater(len(before[2]), 512)
+        self.assertEqual(before[2][:8], bytes.fromhex("d9d505f920a163d7"))
+        with self.assertRaises(CatalogError):
+            reader()
+        self.assertEqual((self.db.read_bytes(), self.db.stat().st_ino, journal.read_bytes()), before)
+        # A regular writable open recovers the isolated control fixture.
+        with self.open():
+            pass
+        self.assertFalse(journal.exists())
+
+        with closing(sqlite3.connect(self.db)) as writer:
+            self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            writer.execute("UPDATE catalog_scope SET root=root")
+            writer.commit()
+            files = {path.name: path.read_bytes() for path in self.db.parent.glob("catalog.sqlite*")}
+            self.assertIn(self.db.name + "-wal", files)
+            with self.assertRaises(CatalogError):
+                reader()
+            self.assertEqual({path.name: path.read_bytes() for path in self.db.parent.glob("catalog.sqlite*")},
+                             files)
+        self.assertEqual(list(self.db.parent.glob("catalog.sqlite*")), [self.db])
+        with self.assertRaises(CatalogError):
+            reader()
+        self.assertEqual(list(self.db.parent.glob("catalog.sqlite*")), [self.db])
+
+    def test_read_only_catalog_pins_snapshot_and_refuses_competing_journal(self):
+        with self.open() as catalog:
+            catalog.enable_batch_completion()
+        before = self.db.read_bytes(), self.db.stat().st_ino
+        with closing(sqlite3.connect(self.db, timeout=0)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            with self.assertRaises(CatalogError):
+                Catalog(self.db, self.root, authorize=self.authorize, read_only=True)
+            writer.rollback()
+            with Catalog(self.db, self.root, authorize=self.authorize, read_only=True) as catalog:
+                self.assertEqual(catalog.inventory_area("operator", authorize_area=lambda *_: True), ())
+                with self.assertRaises(PermissionError):
+                    catalog.enable_batch_completion()
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute("UPDATE catalog_scope SET root='uncommitted'")
+                with self.assertRaises(sqlite3.OperationalError):
+                    writer.commit()
+                # The read snapshot is stable, but a pending journal makes
+                # the protected application lease uncertain at publication.
+                with self.assertRaises(PermissionError):
+                    catalog.verify_snapshot()
+                writer.rollback()
+                catalog.verify_snapshot()
+        self.assertEqual((self.db.read_bytes(), self.db.stat().st_ino), before)
+        self.assertEqual(list(self.db.parent.glob("catalog.sqlite*")), [self.db])
 
     def test_exact_content_groups_preserve_isolated_occurrences(self):
         data = b"first fictional original: same contents in two independently authorized documents"

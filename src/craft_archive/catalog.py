@@ -156,12 +156,22 @@ class Catalog:
     archive paths through verification, any move, and catalog publication.
     """
 
-    def __init__(self, path, root, *, authorize, diagnostics=None, authorize_diagnostic=None):
+    def __init__(self, path, root, *, authorize, diagnostics=None, authorize_diagnostic=None,
+                 read_only=False):
+        """With read_only=True, pin an existing clean rollback-mode catalog.
+
+        Hold the application's archive-area lease through close. The reader
+        acquires a SQLite read snapshot and refuses WAL and rollback journals.
+        Other workers must use that lease for journal-mode or path changes.
+        """
         self._diagnostics = DiagnosticBuffer(diagnostics, authorize_diagnostic)
         self._root = root
         self._authorize = authorize
         self._db = None
+        self._snapshot = None
         try:
+            if type(read_only) is not bool:
+                raise _Unavailable
             for location in (path, root):
                 transfer._safe_path(location)
             identity = transfer._directory(root)
@@ -171,14 +181,19 @@ class Catalog:
             # On Windows the application applies an equivalent private ACL.
             if os.name == "posix":
                 transfer._require(info.st_uid == os.geteuid() and not info.st_mode & 0o077)
-            for candidate in (path, *(path.with_name(path.name + suffix)
-                                      for suffix in ("-journal", "-wal", "-shm"))):
-                if transfer._entry(candidate) is not None:
-                    transfer._single(candidate)
-            self._db = sqlite3.connect(path)
+            if read_only:
+                self._snapshot = (path, transfer._directory(path.parent), self._rollback_stamp(path))
+                self._db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
+            else:
+                for candidate in (path, *self._sidecars(path)):
+                    if transfer._entry(candidate) is not None:
+                        transfer._single(candidate)
+                self._db = sqlite3.connect(path)
             self._db.execute("PRAGMA foreign_keys=ON")
+            if read_only:
+                self._db.execute("BEGIN")
             version, = self._db.execute("PRAGMA user_version").fetchone()
-            if version == 0:
+            if version == 0 and not read_only:
                 tables = self._db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
                 if tables:
                     raise _Conflict
@@ -190,10 +205,12 @@ class Catalog:
             elif version not in (1, 2) or self._db.execute("SELECT * FROM catalog_scope").fetchall() != [
                     (str(root), *map(str, identity))]:
                 raise _Conflict
-            elif version == 2:
+            elif version == 2 or read_only:
                 self._check_completion_schema(version)
             self._root_identity = identity
-        except (_Conflict, sqlite3.Error, OSError, TypeError, ValueError, AttributeError):
+            if read_only:
+                self._verify_snapshot()
+        except (_Unavailable, _Conflict, sqlite3.Error, OSError, TypeError, ValueError, AttributeError):
             if self._db is not None:
                 self._db.close()
             raise self._error("open_catalog", "catalog_unconfirmed") from None
@@ -203,6 +220,40 @@ class Catalog:
 
     def __exit__(self, *_):
         self._db.close()
+
+    @staticmethod
+    def _sidecars(path):
+        return tuple(path.with_name(path.name + suffix) for suffix in ("-journal", "-wal", "-shm"))
+
+    @classmethod
+    def _rollback_stamp(cls, path):
+        stamp = transfer._single(path)
+        if any(transfer._entry(part) is not None for part in cls._sidecars(path)):
+            raise _Unavailable
+        with transfer._open(path, "rb") as stream:
+            if transfer._descriptor(stream) != stamp:
+                raise _Unavailable
+            header = stream.read(20)
+            if (header[:16] != b"SQLite format 3\0" or header[18:20] != b"\x01\x01"
+                    or transfer._descriptor(stream) != stamp):
+                raise _Unavailable
+        if transfer._single(path) != stamp:
+            raise _Unavailable
+        return stamp
+
+    def _verify_snapshot(self):
+        if self._snapshot is None or not self._db.in_transaction:
+            raise _Unavailable
+        path, parent, stamp = self._snapshot
+        if (transfer._directory(path.parent) != parent
+                or transfer._directory(self._root) != self._root_identity
+                or self._rollback_stamp(path) != stamp):
+            raise _Unavailable
+
+    def verify_snapshot(self):
+        """Reconfirm the protected read-only snapshot before delivering results."""
+        with self._failures("verify_catalog_snapshot"):
+            self._verify_snapshot()
 
     def read_diagnostic(self, actor, reference):
         return self._diagnostics.read(actor, reference)
@@ -217,6 +268,13 @@ class Catalog:
 
     @contextmanager
     def _transaction(self, *, write):
+        if self._snapshot is not None:
+            if write:
+                raise _Unavailable
+            self._verify_snapshot()
+            yield
+            self._verify_snapshot()
+            return
         with self._db:
             self._db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield
