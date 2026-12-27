@@ -250,10 +250,10 @@ def _lock(plan):
 
 
 @contextmanager
-def _file_lock(path):
+def _file_lock(path, *, create=True):
     if _entry(path) is not None:
         _single(path)
-    with _open(path, "a+b") as lock:
+    with _open(path, "a+b" if create else "r+b") as lock:
         _require(_descriptor(lock) == _single(path))
         lock.seek(0)
         try:
