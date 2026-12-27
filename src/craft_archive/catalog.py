@@ -497,6 +497,50 @@ class Catalog:
                     results.append(item.entry)
             return tuple(results)
 
+    def inventory_area(self, actor, *, authorize_area):
+        """Return readable occurrences in this catalog's bound archive root.
+
+        The trusted authorize_area(actor, catalog, root) callback must confirm the
+        same current authorization for this request before and after the read.
+        The existing occurrence callback must use that authorization and return
+        an explicit boolean for each read decision.
+        """
+        operation = "read_area_inventory"
+
+        def confirm_scope():
+            try:
+                confirmed = (authorize_area(actor, self, self._root) is True
+                             and transfer._directory(self._root) == self._root_identity)
+            except Exception:
+                confirmed = False
+            if not confirmed:
+                raise _Unavailable
+
+        with self._failures(operation):
+            if type(actor) is not str or not actor.strip() or not callable(authorize_area):
+                raise _Unavailable
+            confirm_scope()
+            with self._transaction(write=False):
+                results = []
+                for key, raw in self._db.execute("SELECT key, metadata FROM occurrences ORDER BY key"):
+                    item = _decode(raw)
+                    try:
+                        allowed = self._authorize(actor, ("read",), (item,))
+                    except PermissionError:
+                        raise _Unavailable from None
+                    except Exception:
+                        raise self._error(operation, "catalog_unconfirmed", stage="authorization") from None
+                    if type(allowed) is not bool:
+                        raise self._error(operation, "catalog_unconfirmed", stage="authorization")
+                    if allowed:
+                        entry = item.entry
+                        transfer._safe_path(entry.path)
+                        if key != entry.key or self._root not in entry.path.parents:
+                            raise self._error(operation, "catalog_unconfirmed", stage="verification")
+                        results.append(entry)
+                confirm_scope()
+                return tuple(results)
+
     def _page(self, actor, reference, actions):
         if type(reference) is not PageReference:
             raise _Unavailable
