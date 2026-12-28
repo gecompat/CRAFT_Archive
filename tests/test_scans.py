@@ -2,7 +2,7 @@
 
 import unittest
 
-from craft_archive.scans import Page, ScanBatch
+from craft_archive.scans import Page, ScanBatch, SheetEvidence, SheetReview
 
 
 def page(n, **hints):
@@ -95,6 +95,106 @@ class ReviewTests(unittest.TestCase):
         self.assertRaises(ValueError, scan.assign, {"a": [1]}, exclude=[1], resolved=True)
         self.assertEqual(scan.revision, 0)
         self.assertRaises(ValueError, scan.undo)
+
+
+class SheetReviewTests(unittest.TestCase):
+    def batch(self, front, back=(), **options):
+        return ScanBatch(front, back, authorize=lambda *_: True, **options)
+
+    def test_duplex_counts_blank_back_and_excludes_confirmed_separator(self):
+        front = [page(n) for n in (1, 3, 5, 7)]
+        back = [page(n, blank=n in (2, 4)) for n in (8, 6, 4, 2)]
+        for order, separator in ((3, None), (None, 3), (3, 3), (None, None)):
+            for reverse, inbound, separator_pages in ((True, back, (1, 8)),
+                                                      (False, list(reversed(back)), (1, 5))):
+                with self.subTest(order=order, separator=separator, reverse=reverse):
+                    old = self.batch(front, inbound, reverse_backs=reverse)
+                    evidence = SheetEvidence(order, separator, separator_pages)
+                    scan = self.batch(front, inbound, reverse_backs=reverse, sheet_evidence=evidence)
+                    self.assertIsNone(old.sheet_review)
+                    self.assertEqual(scan.sheet_review, SheetReview(order, separator, 3, ()))
+                    self.assertEqual(scan.order, old.order)
+                    self.assertEqual(scan.issues, old.issues)
+                    self.assertIn(("blank", 4), scan.issues)
+                    self.assertEqual(scan.revision, 0)
+                    revision = scan.assign({"letter": scan.order[2:]},
+                                           exclude=scan.order[:2], resolved=True)
+                    self.assertEqual(scan.view("reader", "letter", revision)[0],
+                                     {"page": 1, "rotation": 0})
+                    self.assertEqual(scan.origins("operator", "letter", revision),
+                                     tuple(page(n, blank=n == 4) for n in range(3, 9)))
+
+    def test_simplex_counts_separators_and_keeps_mismatch_at_batch_level(self):
+        front = [page(n) for n in (1, 2, 3, 4)]
+        for expected, issues in ((3, ()), (4, (("below_expectation", None),)),
+                                 (2, (("above_expectation", None),))):
+            with self.subTest(expected=expected):
+                scan = self.batch(front, sheet_evidence=SheetEvidence(expected, separator_pages=(2,)))
+                self.assertEqual(scan.sheet_review, SheetReview(expected, None, 3, issues))
+
+    def test_conflict_retains_both_expectations_even_without_a_pairing(self):
+        evidence = SheetEvidence(3, 4)
+        scan = self.batch([page(1), page(2), page(3)], sheet_evidence=evidence)
+        self.assertEqual(scan.sheet_review,
+                         SheetReview(3, 4, 3, (("conflicting_expectations", None),)))
+        scan = self.batch([page(1), page(3)], [page(2)], sheet_evidence=evidence)
+        self.assertEqual(scan.sheet_review, SheetReview(3, 4, None, (
+            ("unbalanced_passes", None), ("conflicting_expectations", None))))
+
+    def test_balanced_pairs_can_still_be_short_or_have_multiple_feed(self):
+        front = [page(n) for n in (1, 3, 5, 7)]
+        back = [page(n) for n in (8, 6, 4, 2)]
+        scan = self.batch(front, back, sheet_evidence=SheetEvidence(multiple_feed=True))
+        self.assertEqual(scan.sheet_review, SheetReview(None, None, 4, (("multiple_feed", None),)))
+        scan = self.batch(front, back, sheet_evidence=SheetEvidence(order_sheets=5, multiple_feed=True))
+        self.assertEqual(scan.sheet_review, SheetReview(5, None, 4, (
+            ("below_expectation", None), ("multiple_feed", None))))
+        scan = self.batch(front, back, sheet_evidence=SheetEvidence())
+        self.assertEqual(scan.sheet_review, SheetReview(None, None, 4, ()))
+
+    def test_explicit_missing_side_and_ambiguous_pairs_are_not_blank(self):
+        evidence = SheetEvidence(order_sheets=3)
+        scan = self.batch([page(1), page(3), page(5)], [page(6), None, page(2)],
+                          sheet_evidence=evidence)
+        self.assertIsNone(scan.sheet_review.observed_sheets)
+        self.assertIn(("missing_side", 4), scan.sheet_review.issues)
+        self.assertNotIn(("blank", 4), scan.issues)
+        scan = self.batch([page(1), page(3), page(4)], [page(2)], sheet_evidence=evidence)
+        self.assertEqual(scan.sheet_review, SheetReview(3, None, None, (("unbalanced_passes", None),)))
+        scan = self.batch([page(1, sequence=1), page(3, sequence=3)], [page(4), page(2)],
+                          sheet_evidence=evidence)
+        self.assertEqual(scan.sheet_review, SheetReview(3, None, None, (("sequence", 3),)))
+
+    def test_declared_duplex_with_no_back_pass_is_not_simplex(self):
+        front = [page(1), page(2)]
+        scan = self.batch(front, sheet_evidence=SheetEvidence(2, duplex=True))
+        self.assertEqual(scan.order, (1, 2))
+        self.assertEqual(scan.sheet_review, SheetReview(2, None, None, (("unbalanced_passes", None),)))
+        scan = self.batch(front, sheet_evidence=SheetEvidence(2, duplex=False))
+        self.assertEqual(scan.sheet_review, SheetReview(2, None, 2, ()))
+        scan = self.batch([page(1)], [page(2)], sheet_evidence=SheetEvidence(2, duplex=False))
+        self.assertEqual(scan.sheet_review,
+                         SheetReview(2, None, None, (("capture_mode_conflict", None),)))
+
+    def test_partial_separator_claim_cannot_hide_a_document_sheet(self):
+        scan = self.batch([page(1), page(3)], [page(4), page(2, blank=True)],
+                          sheet_evidence=SheetEvidence(1, separator_pages=(1,)))
+        self.assertEqual(scan.sheet_review,
+                         SheetReview(1, None, None, (("separator_pair_conflict", 1),)))
+        self.assertIn(("blank", 2), scan.issues)
+
+    def test_repeated_observations_are_not_new_sheets(self):
+        scan = self.batch([page(1), page(1)], sheet_evidence=SheetEvidence(2))
+        self.assertEqual(scan.sheet_review, SheetReview(2, None, None, (("duplicate", 2),)))
+
+    def test_rejects_untyped_evidence_and_unknown_separator_ids(self):
+        for fields in ({"order_sheets": True}, {"separator_sheets": 0},
+                       {"separator_pages": [1]}, {"separator_pages": (1, 1)},
+                       {"separator_pages": (False,)}, {"multiple_feed": 1}, {"duplex": 1}):
+            with self.subTest(fields=fields):
+                self.assertRaises(ValueError, SheetEvidence, **fields)
+        self.assertRaises(ValueError, self.batch, [page(1)], sheet_evidence={"order_sheets": 1})
+        self.assertRaises(ValueError, self.batch, [page(1)], sheet_evidence=SheetEvidence(separator_pages=(2,)))
 
 
 class AccessTests(unittest.TestCase):

@@ -81,8 +81,10 @@ Store a separate `CloseApproval` for the exact source, active layout and
 approved document IDs. Set `keep_source=True` to retain the scan.
 Call `close(actor, approval_id)`. This requires inspection authority for the
 complete physical source and fresh rights for the required document outputs.
-A pending page, missing output confirmation or a retained source policy
-blocks removal.
+A pending page, open [physical sheet review](SCANS.md#compare-physical-sheet-counts),
+missing output confirmation or a retained source policy blocks removal. An open
+sheet review leaves separately approved placements available to store or verify.
+The closure still requires its own inspection and removal authority.
 
 A removal decision rechecks `inspect`, `copy`, `move` and `delete` for all
 physical pages, including exclusions, and rechecks the approved output

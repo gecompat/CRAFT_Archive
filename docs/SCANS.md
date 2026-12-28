@@ -16,6 +16,44 @@ Pass the [local SQL authority](PILOT.md#one-decision-per-request) as `authorize`
 - Each entry in `issues` gives a reason and a one-based position in the proposal. Missing sides, physical gaps, repeated observations, conflicting source revisions and repeated fingerprints require review. Optional ascending scanner sequence numbers serve as hints within a pass. A discontinuity signals uncertainty. A shorter pass alone cannot identify where a page was lost. Mark known gaps explicitly.
 - The caller supplies orientation and quality hints. A nonzero clockwise rotation, blank side, foreign sheet or uncertain recognition also requires review. A blank side is still an observed page. Scanner hints and document contents cannot authorize an assignment.
 
+## Compare physical sheet counts
+
+Pass `sheet_evidence=SheetEvidence(...)` to `ScanBatch` to review sheets before
+closing the batch. Supply the optional positive integer `order_sheets` from the
+scan order and `separator_sheets` from separator information already verified
+for that same batch. The caller must validate the association and any rules
+or rights independently. Set `multiple_feed=True` when the scanner reports a
+potential multiple feed for this batch. If the order establishes the capture
+mode, set `duplex=True` or `duplex=False` so that a wholly missing back pass or
+a pass contrary to the order remains open for review. With `duplex=None` the
+review uses the observed passes.
+
+Set `separator_pages` to a tuple of the observed input IDs confirmed to belong
+to pure separator sheets. In duplex mode, include both IDs of the paired sheet,
+even for a blank back. The two sides of a document sheet count once. An observed
+blank back remains part of its sheet. Use an explicit missing-side marker when
+the position is known and keep the original observations.
+
+Read `scan.sheet_review` in the same private operator boundary as `order` and
+`issues`. It returns both expectations, the observed document sheet count when
+the proposal supports one, and pairs of issue code and one-based proposal
+position. An issue without a supported position uses `None`. This includes a
+count mismatch (`below_expectation` or `above_expectation`), conflicting counts
+(`conflicting_expectations`), an unmatched or missing back pass
+(`unbalanced_passes`), an unexpected back pass (`capture_mode_conflict`) and a
+batch-level `multiple_feed` report. A marked separator side paired with an
+unmarked side has `separator_pair_conflict`. Duplicates, sequence discontinuities
+and other ambiguous observations can also prevent a usable count. The proposal's
+position marks the relevant observation or an explicitly marked gap.
+
+The reported count describes the scan proposal. Even a matching count with no
+issues does not establish that it captured every physical document sheet.
+Use a fresh review with the retained original passes when verified evidence
+changes. Bind any subsequent archival approvals to that review's new layout.
+The sheet review does not decode codes, detect a physical multi-feed itself
+or change the original order or page assignments. Without supplied sheet
+evidence, `sheet_review` is `None` and the existing page review applies.
+
 ## Correct a group
 
 `assign(letters, *, rotations=None, exclude=(), resolved=False)` accepts a complete mapping of opaque letter IDs to ordered input ID lists. Use keyword arguments for rotations, exclusions and resolution. Include every observation exactly once, either in one letter or in the exclusion list. Repeated copies of the same physical page or competing revisions of one source cannot both be assigned. Keep unresolved material at intake. Set `resolved=True` only after an operator has reviewed every warning and exclusion. This decision never fills gaps or deletes an original.
