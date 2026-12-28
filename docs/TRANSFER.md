@@ -81,6 +81,45 @@ after the atomic rename. This tests a cold process readback after a successful
 flush on the tested backing. Power-loss recovery and filesystem-specific
 durability still require their own qualification.
 
+### SMB3 publication and a canonical name domain
+
+`tests/share_smb_name_probe.py` adds a second opt-in experiment using the
+same disconnected Ubuntu container and the Ubuntu `python3-impacket`
+package. Run `PYTHONPATH=src python3 -B tests/share_smb_name_probe.py`. The
+two independent encrypted SMB 3.1.1 sessions request `FILE_CREATE` and use
+`SET_INFO` with `ReplaceIfExists=0` on the original open handle. The server
+returns the object's index for a named readback. A newly connected client
+checks the same index and bytes. The probe never enumerates the destination.
+
+The ordinary case-insensitive share allowed both concurrent case variants
+of a new name. With write/search and no directory read, it rejected even an
+idle no-replace rename when resolving the destination by scanning the
+directory. A separate canonical share used `case sensitive = yes`,
+`default case = lower`, `preserve case = no`, `short preserve case = no` and
+`mangled names = no`. For the tested ASCII PDF names, uppercase-only
+requests reached the lowercase backing path. Concurrent create and rename
+requests with case variants had one winner, and an occupied name preserved
+both the published object and the loser's private staged object.
+
+The canonical policy only covers requests through that export. The probe
+explicitly excludes SMB3 POSIX extensions and does not qualify clients using
+them. A direct Linux writer or another export of the same backing directory
+can still create a case variant. A distinct authorized SMB account mapped
+to the worker's effective UID could also modify the same object while the
+staging, rename or readback handle remained open. Keep actual writers and
+effective identities within the qualified boundary through the verified
+receipt. A new export on its own cannot close older write paths.
+
+A service-only writable child directory within a destination is a separate
+candidate. It needs a bound directory identity and effective protection at
+its parent as well as within the child. Prove that other writers cannot
+rename, remove or replace the child, create an ambiguous sibling name, or
+reach the child's files through a different export or a direct filesystem
+path. On a sticky Linux parent, verify the parent and child owners and the
+effective SMB delete and rename policy. Also verify the intended readers can
+still use the output. This would place output at a different location within
+the destination and requires its own agreement and qualification.
+
 ## Establish the boundary first
 
 - Use existing private directories on a local filesystem with stable file
