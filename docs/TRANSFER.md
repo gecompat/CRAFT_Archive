@@ -47,6 +47,40 @@ Windows and Linux. A Share storage adapter must separately qualify these
 filesystem, permission and recovery guarantees on its supported share before
 any real use.
 
+### Linux backing with concurrent SMB writers
+
+`test_share_backing.py` checks the filesystem's actual case behavior. The
+journal serializes participating Archive jobs that fold to the same name.
+It cannot serialize an SMB writer making a different spelling directly in a
+case-sensitive backing directory. Linux `renameat2` with `RENAME_NOREPLACE`
+rejects an exact kernel name collision. Samba's case-insensitive lookup does
+not make the local backing lookup case-insensitive. Refuse a shared
+publication profile unless the backing or a cooperating server enforces the
+same filename equivalence for every writer.
+
+The opt-in `tests/share_samba_probe.py` requires a fresh disposable Ubuntu
+Docker container started with `--init` and with Python, Samba and `smbclient`.
+Install the packages from Ubuntu
+before disconnecting the container from all networks. Run
+`PYTHONPATH=src python3 -B tests/share_samba_probe.py` under container root with
+only loopback available. The probe creates two synthetic Samba accounts and
+its own files, checks encrypted SMB3 traffic on loopback and uses Linux
+directory descriptors for publication against the same backing. It checks
+exact and case-variant collisions, refusal to list or touch another owner's
+output, in-place writes by the same effective owner, and readback after an
+Archive worker exits before recording success. Destroy the container after
+the probe.
+
+Preserve the intended output ownership and access policy even during recovery.
+The sticky directory and per-user file mode in the lab protect against the
+distinct second writer. A worker and an SMB account with the same effective
+UID can still mutate the output in place. The held production adapter must
+exclude or detect such interference until its final verified receipt. On
+Linux the probe uses `fsync` on the staged file and `syncfs` on its descriptor
+after the atomic rename. This tests a cold process readback after a successful
+flush on the tested backing. Power-loss recovery and filesystem-specific
+durability still require their own qualification.
+
 ## Establish the boundary first
 
 - Use existing private directories on a local filesystem with stable file
