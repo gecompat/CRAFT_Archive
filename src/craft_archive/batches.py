@@ -264,6 +264,11 @@ class BatchArchive:
                     self._verify_source(current)
                     return self._result("close_batch", "retained", "pending_pages")
 
+                sheets = self._scan.sheet_review
+                if sheets is not None and sheets.issues:
+                    self._verify_source(current)
+                    return self._result("close_batch", "retained", "pending_sheet_review")
+
                 documents = tuple(self._approval(actor, item, DocumentApproval)
                                   for item in approved.documents)
                 if (len(documents) != len(layout.letters)

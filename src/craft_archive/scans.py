@@ -45,6 +45,37 @@ class Page:
             raise ValueError("Invalid page metadata.")
 
 
+@dataclass(frozen=True, slots=True)
+class SheetEvidence:
+    """Trusted, batch-scoped inputs for the physical sheet review."""
+
+    order_sheets: int | None = None
+    separator_sheets: int | None = None
+    separator_pages: tuple[int, ...] = ()
+    multiple_feed: bool = False
+    duplex: bool | None = None
+
+    def __post_init__(self):
+        if (any(value is not None and not _number(value)
+                for value in (self.order_sheets, self.separator_sheets))
+                or type(self.separator_pages) is not tuple
+                or any(not _number(key) for key in self.separator_pages)
+                or len(set(self.separator_pages)) != len(self.separator_pages)
+                or type(self.multiple_feed) is not bool
+                or (self.duplex is not None and type(self.duplex) is not bool)):
+            raise ValueError("Invalid sheet evidence. Check the batch counts and separator observations.")
+
+
+@dataclass(frozen=True, slots=True)
+class SheetReview:
+    """Operator-only comparison. An empty issue list does not prove completeness."""
+
+    order_sheets: int | None
+    separator_sheets: int | None
+    observed_sheets: int | None
+    issues: tuple[tuple[str, int | None], ...]
+
+
 @dataclass(frozen=True)
 class _Plan:
     letters: tuple
@@ -107,16 +138,76 @@ def _review(pages, order, warnings):
                 yield kind, position
 
 
+def _review_sheets(evidence, order, issues, *, duplex, unbalanced):
+    if evidence is None:
+        return None
+    separators = set(evidence.separator_pages)
+    if not separators.issubset(order):
+        raise ValueError("Unknown separator observation. Check which input belongs to this batch.")
+
+    findings = []
+    if unbalanced or (evidence.duplex is True and not duplex):
+        findings.append(("unbalanced_passes", None))
+    if evidence.duplex is False and duplex:
+        findings.append(("capture_mode_conflict", None))
+    for kind, position in issues:
+        if kind in ("rotation", "blank"):
+            continue
+        if kind == "gap" and order[position - 1] is None:
+            # The proposal pads the shorter pass. This does not locate a loss.
+            if not unbalanced:
+                findings.append(("missing_side", position))
+        else:
+            findings.append((kind, None if unbalanced else position))
+
+    observed = None
+    if not findings:
+        width = 2 if duplex else 1
+        observed = 0
+        for start in range(0, len(order), width):
+            sheet = order[start:start + width]
+            marked = [position for position, key in enumerate(sheet, start + 1)
+                      if key in separators]
+            if not marked:
+                observed += 1
+            elif len(marked) != width:
+                findings.append(("separator_pair_conflict", marked[0]))
+        if findings:
+            observed = None
+
+    expected = evidence.order_sheets
+    if expected is None:
+        expected = evidence.separator_sheets
+    if (evidence.order_sheets is not None and evidence.separator_sheets is not None
+            and evidence.order_sheets != evidence.separator_sheets):
+        findings.append(("conflicting_expectations", None))
+    elif expected is not None and observed is not None:
+        if observed < expected:
+            findings.append(("below_expectation", None))
+        elif observed > expected:
+            findings.append(("above_expectation", None))
+
+    if evidence.multiple_feed:
+        findings.append(("multiple_feed", None))
+    return SheetReview(evidence.order_sheets, evidence.separator_sheets, observed,
+                       tuple(dict.fromkeys(findings)))
+
+
 class ScanBatch:
     """Keep operator edits private. Only authorized views cross the reader boundary."""
 
-    def __init__(self, fronts, backs, *, authorize, reverse_backs=True):
+    def __init__(self, fronts, backs, *, authorize, reverse_backs=True,
+                 sheet_evidence: SheetEvidence | None = None):
         if (not callable(authorize) or type(reverse_backs) is not bool
                 or any(type(stack) not in (list, tuple) for stack in (fronts, backs))):
             raise ValueError("Supply two ordered passes and an authority.")
         pages, (odd, even), warnings = _observations((fronts, backs))
+        if sheet_evidence is not None and type(sheet_evidence) is not SheetEvidence:
+            raise ValueError("Supply verified sheet evidence for the batch.")
         self._pages = pages
-        if even:
+        duplex = bool(even)
+        unbalanced = duplex and len(odd) != len(even)
+        if duplex:
             if reverse_backs:
                 even.reverse()
             size = max(len(odd), len(even))
@@ -126,6 +217,8 @@ class ScanBatch:
         else:
             self._order = tuple(odd)
         self._issues = tuple(_review(pages, self._order, warnings))
+        self._sheet_review = _review_sheets(sheet_evidence, self._order, self._issues,
+                                          duplex=duplex, unbalanced=unbalanced)
         self._authorize = authorize
         self._identity = uuid4().hex
         self._lock = Lock()
@@ -141,6 +234,11 @@ class ScanBatch:
     @property
     def issues(self):
         return self._issues
+
+    @property
+    def sheet_review(self) -> SheetReview | None:
+        """Return the physical sheet review to the trusted batch operator."""
+        return self._sheet_review
 
     @property
     def revision(self):

@@ -11,7 +11,7 @@ from uuid import uuid4
 from craft_archive import archive, reclassify, transfer
 from craft_archive.batches import BatchArchive, BatchSource, CloseApproval, DocumentApproval
 from craft_archive.intake import Assignment, Intake
-from craft_archive.scans import Page, ScanBatch
+from craft_archive.scans import Page, ScanBatch, SheetEvidence
 
 
 INITIAL = {"first": (1, 2, 3), "second": (4, 5), "third": (9, 10)}
@@ -38,10 +38,11 @@ class BatchTests(unittest.TestCase):
         self.scope = archive.RemovalScope(True, False, False, False)
         self.restart(INITIAL, pending=(6, 7, 8))
 
-    def restart(self, letters, *, pending=(), exclude=(), sink=None):
-        pages = [Page(self.source.key, i, self.source.revision, i, uncertain=6 <= i <= 8)
+    def restart(self, letters, *, pending=(), exclude=(), sink=None, sheet_evidence=None):
+        pages = [Page(self.source.key, i, self.source.revision, i,
+                      uncertain=sheet_evidence is None and 6 <= i <= 8)
                  for i in range(1, 11)]
-        self.scan = ScanBatch(pages, [], authorize=lambda *args: False)
+        self.scan = ScanBatch(pages, [], authorize=lambda *args: False, sheet_evidence=sheet_evidence)
         self.scan.assign(letters, pending=pending, exclude=exclude, resolved=True)
         self.batch = BatchArchive(self.scan, self.source, self.journal,
                                   current_source=lambda: self.source, load_approval=self.load,
@@ -117,6 +118,40 @@ class BatchTests(unittest.TestCase):
         self.assertEqual((moved.entry.key, moved.entry.revision, moved.entry.stamp[:2]),
                          (entry.key, entry.revision, entry.stamp[:2]))
         self.assertFalse(entry.path.exists())
+
+    def test_open_sheet_review_keeps_source_without_blocking_verified_placements(self):
+        self.restart(COMPLETE, sheet_evidence=SheetEvidence(11))
+        self.assertEqual(self.scan.sheet_review.issues, (("below_expectation", None),))
+        approvals = [self.approve(letter) for letter in COMPLETE]
+        stored = [self.store(item) for item in approvals]
+        self.assertTrue(all(result.status == "stored" for result in stored))
+        before = transfer.inspect_source(self.source.path, authorize=lambda: True)
+        finish = self.close_approval(approvals)
+
+        blocked = self.close(finish)
+        self.assertEqual((blocked.status, blocked.reason), ("retained", "pending_sheet_review"))
+        self.assertEqual(transfer.inspect_source(self.source.path, authorize=lambda: True), before)
+        self.assertEqual(self.source.path.read_bytes(), self.data)
+        self.assertEqual([self.store(item) for item in approvals], stored)
+        diagnosis = self.batch.read_diagnostic("diagnostician", blocked.notice.reference)
+        self.assertEqual((diagnosis.operation, diagnosis.cause),
+                         ("close_batch", "unresolved_sheet_evidence"))
+        self.assertIsNone(self.batch.read_diagnostic("reader", blocked.notice.reference))
+        denied = self.batch.close("reader", finish)
+        missing = self.batch.close("operator", uuid4().hex)
+        self.assertEqual(denied, missing)
+        self.assertEqual(denied.notice.message, missing.notice.message)
+
+        # A reviewed correction is rebuilt with a new approved layout.
+        self.restart(COMPLETE, sheet_evidence=SheetEvidence(10))
+        self.assertEqual(self.close(finish).status, "unavailable")
+        renewed = [self.approve(letter) for letter in COMPLETE]
+        finish = self.close_approval(renewed)
+        self.delete.clear()
+        self.assertEqual(self.close(finish).reason, "removal_not_authorized")
+        self.delete.update(range(1, 11))
+        self.assertEqual(self.close(finish).status, "archived")
+        self.assertFalse(self.source.path.exists())
 
     def test_scope_and_verified_targets_at_final_removal(self):
         self.restart(INITIAL, exclude=(6, 7, 8))

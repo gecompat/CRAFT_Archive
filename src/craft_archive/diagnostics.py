@@ -46,6 +46,8 @@ _REASONS = {
                        "The document output could not be matched to the approval. Review the current document before retrying."),
     "pending_pages": ("review", "unresolved_pages",
                       "The shared scan was kept. Resolve the pending pages before closing the batch."),
+    "pending_sheet_review": ("review", "unresolved_sheet_evidence",
+                             "The shared scan was kept. Resolve the sheet review before closing the batch."),
     "output_not_confirmed": ("verification", "unconfirmed_destination",
                              "The shared scan was kept. Verify each required document placement before closing the batch."),
     "reconcile_storage": ("storage", "unknown",
