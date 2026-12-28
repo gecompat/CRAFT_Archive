@@ -47,6 +47,55 @@ Windows and Linux. A Share storage adapter must separately qualify these
 filesystem, permission and recovery guarantees on its supported share before
 any real use.
 
+### Optional Linux storage binding
+
+The trusted operator supplies previously approved directories and principals to
+`craft_archive.linux_share.open_linux_share`. The app supplies only the two
+server-resolved PDF names for that assignment. The context yields a
+`ShareStorage` adapter. Call `storage.review_source()` to obtain the exact
+source object for `ShareCopyPlan`. Keep the context and the operator's
+protection hold open through plan confirmation, execution or read-only
+confirmation. Reopen using the same approved name and durable binding after a
+process exit. An unsupported platform or a changed binding stops the operation.
+
+- Build the approved `Protection` from trusted directory descriptors using
+  `directory_identity(fd)` and the approved assignment, destination scope,
+  service UID, GID and supplementary groups, and the target and parent owners.
+  Preserve these durable directory identities across processes. At runtime the
+  adapter reopens names without following symlinks, matches identities and pins
+  the new mount's kernel-unique IDs. A changed device number is grounds for a
+  separate operator review. Keep the same protected journal and collision scope.
+- Pass a separately trusted `target_metadata_fd` opened on the exact target in
+  the same mount view. The adapter uses it for the directory flags and performs
+  named lookup through the working descriptors. It never enumerates the target.
+  The service needs target write/search access without directory read through
+  its ordinary credentials. The app must keep the metadata descriptor private.
+- Use an ext4 casefold and directory-sync target with a pre-existing, private
+  directory-sync staging subdirectory on the same mount. Use trusted owners other
+  than the service UID for the sticky target and its parent, and
+  protect the parent against replacement by other writers. The input must be
+  non-writable by the service at the directory level. The adapter opens the
+  exact regular source read-only without atime updates. It stages the bytes
+  privately, synchronizes the staged file and publishes with
+  `renameat2(RENAME_NOREPLACE)`. The adapter does not set ACLs or directory flags.
+- Supply an independently authenticated and held `attest(binding, mounts)`
+  operation that returns the exact approved `Protection` when it confirms the
+  live mount IDs and effective permissions. It must cover external local
+  writers, SMB identity mapping, privileged access, and ancestor replacement.
+  In particular it must exclude other writers using the service UID and
+  writers who can modify, replace or remove the published output. This module
+  checks local structural prerequisites. The application or operator must
+  verify the effective Samba policy and other write paths independently.
+- Read-only confirmation checks one named output against the recorded identity
+  and digest without flushing or rewriting it. A cold readback after a lost
+  reply cannot demonstrate recovery after power loss. Actual storage durability
+  and effective share protection require separate qualification before use.
+
+`test_linux_share.py` checks platform refusal and supports an isolated Linux
+test with two effective identities, real descriptors and exclusive rename.
+That test models the casefold and directory-sync capabilities in its positive
+case. Qualify those capabilities on the actual disposable backing separately.
+
 ### Linux backing with concurrent SMB writers
 
 `test_share_backing.py` checks the filesystem's actual case behavior. The
