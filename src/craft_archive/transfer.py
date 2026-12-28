@@ -261,7 +261,7 @@ def _file_lock(path, *, create=True):
 
 @contextmanager
 def _read_only_file_lock(path):
-    """Take the same exclusive lock on an existing file opened read-only."""
+    """Lock an existing file read-only and yield its live identity check."""
     _safe_path(path)
     parent = _directory(path.parent)
     expected = _single(path)
@@ -275,7 +275,7 @@ def _read_only_file_lock(path):
         _acquire_exclusive(lock)
         verify(lock)
         try:
-            yield
+            yield lambda: verify(lock)
         finally:
             verify(lock)
 

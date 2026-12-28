@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from craft_archive import archive, reclassify, transfer
 from craft_archive.archive import RemovalScope
+from craft_archive.diagnostics import ArchiveUnavailable
 from craft_archive.intake import Assignment, Intake, IntakeError
 from craft_archive.permissions import Permissions
 
@@ -56,6 +57,10 @@ class ArchiveTests(unittest.TestCase):
     def resume(self, preview):
         return self.start().resume_archive("operator", preview.approval_id)
 
+    def placement_inventory(self):
+        return {path: (transfer._single(path), path.read_bytes())
+                for path in (self.source, *self.target.parent.iterdir(), *self.journal.iterdir())}
+
     def test_corrected_only(self):
         self.assign(corrected=self.corrected)
         for wrong in (None, self.original):
@@ -78,6 +83,80 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(result.placement.path, self.target)
         self.assertEqual(self.source.read_bytes(), self.original)
         self.assertEqual(self.target.read_bytes(), self.corrected)
+
+    def test_confirmed_archive_holds_the_existing_lock_and_leaves_every_file_unchanged(self):
+        self.assign(keep=True)
+        preview = self.prepare()
+        completed = self.intake.execute("operator", preview)
+        self.assertEqual(completed.status, "retained")
+        before = self.placement_inventory()
+        with patch.object(transfer, "_execute_locked", side_effect=AssertionError("unexpected transfer")):
+            with self.start().confirmed_archive("operator", preview.approval_id) as (observed, recheck):
+                self.assertEqual(observed, completed)
+                self.assertIs(recheck(), True)
+                with self.assertRaises(transfer.CopyError), transfer._file_lock(
+                        transfer._journal(preview.transfer).with_suffix(".lock")):
+                    self.fail("the existing journal lock was released")
+        with self.assertRaises(ArchiveUnavailable):
+            recheck()
+        self.assertEqual(self.placement_inventory(), before)
+
+    def test_confirmed_archive_requires_a_completed_existing_transfer(self):
+        self.assign(keep=True)
+        preview = self.prepare()
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                if interrupted:
+                    with patch.object(transfer, "_publish", side_effect=OSError("interrupted publication")):
+                        self.assertEqual(self.intake.execute("operator", preview).status, "review")
+                    self.assertEqual(transfer._record(preview.transfer)["phase"], "prepared")
+                before = self.placement_inventory()
+                with self.assertRaises(ArchiveUnavailable), self.start().confirmed_archive("operator", preview.approval_id):
+                    self.fail("an unfinished transfer returned a placement")
+                self.assertEqual(self.placement_inventory(), before)
+                self.assertFalse(self.target.exists())
+
+    def test_confirmed_archive_rejects_an_equal_bytes_replacement_target(self):
+        self.assign(keep=True)
+        preview = self.prepare()
+        completed = self.intake.execute("operator", preview)
+        replacement = self.target.with_suffix(".replacement")
+        replacement.write_bytes(self.original)
+        replacement.replace(self.target)
+        self.assertNotEqual(transfer._single(self.target)[:2], completed.placement.stamp[:2])
+        before = self.placement_inventory()
+        with self.assertRaises(ArchiveUnavailable), self.start().confirmed_archive("operator", preview.approval_id):
+            self.fail("an unrelated target returned a placement")
+        self.assertEqual(self.placement_inventory(), before)
+
+    def test_confirmed_archive_rechecks_current_rights_and_the_exact_approval(self):
+        self.assign(keep=True)
+        preview = self.prepare()
+        self.assertEqual(self.intake.execute("operator", preview).status, "retained")
+        before = self.placement_inventory()
+        with self.start().confirmed_archive("operator", preview.approval_id) as (_, recheck):
+            self.rights.set_file("operator", self.item, "copy", (1,))
+            with self.assertRaises(ArchiveUnavailable) as revoked:
+                recheck()
+            self.rights.set_file("operator", self.item, "copy", (1, 2))
+            read_digest = transfer._digest
+
+            def revoke_after_read(path, stamp):
+                result = read_digest(path, stamp)
+                if path == self.source:
+                    self.rights.set_file("operator", self.item, "copy", (1,))
+                return result
+
+            with patch.object(transfer, "_digest", revoke_after_read), self.assertRaises(ArchiveUnavailable):
+                recheck()
+            self.rights.set_file("operator", self.item, "copy", (1, 2))
+            del self.approved["operator", preview.approval_id]
+            with self.assertRaises(ArchiveUnavailable) as missing:
+                recheck()
+            self.assertEqual(str(revoked.exception), str(missing.exception))
+        with self.assertRaises(ArchiveUnavailable), self.start().confirmed_archive("reader", preview.approval_id):
+            self.fail("a foreign approval returned a placement")
+        self.assertEqual(self.placement_inventory(), before)
 
     def test_retained_correction_reconciles_after_lost_confirmation(self):
         self.assign(keep=True, corrected=self.corrected)

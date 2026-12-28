@@ -1,5 +1,6 @@
 """Admit one request at a time and keep checking the physical assignment."""
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -7,6 +8,7 @@ from threading import Lock
 from typing import Callable
 from uuid import uuid4
 
+from . import archive, transfer
 from .archive import ArchiveResult, RemovalScope, _complete, _safe_scope
 from .diagnostics import ArchiveUnavailable, DiagnosticBuffer, notice
 from .transfer import CopyError, CopyPlan, CopyResult, _key, execute_copy, inspect_source, plan_copy
@@ -227,6 +229,66 @@ class Intake:
         except (PermissionError, IntakeError) as error:
             self._archive_error("resume_file", error)
 
+    @contextmanager
+    def confirmed_archive(self, actor: str, approval_id: str):
+        """Yield an existing retention result and its recheck under the transfer lock.
+
+        The trusted application must load the original approved operation and
+        hold its live approval and authority through the handoff. Call the
+        recheck immediately before the dependent commit. It is valid only
+        inside this context. This reader requires an existing complete
+        transfer and never creates, repairs or resumes one.
+        """
+        def unavailable():
+            return ArchiveUnavailable(notice("confirm_file", "unavailable", self._diagnostics, stage="verification"))
+
+        with ExitStack() as locks:
+            try:
+                preview = self._load_approved_archive(actor, approval_id)
+                item = preview.receipt.assignment
+                if not item.keep_source or preview.retention_reason != "requested_retention":
+                    raise PermissionError
+                plan = self._archive_plan(preview)
+
+                def current():
+                    active = self._load_approved_archive(actor, approval_id)
+                    active_plan = self._archive_plan(active)
+                    return (active == preview and item.matches(active.receipt.assignment)
+                            and str(active_plan.journal_dir) == str(plan.journal_dir))
+
+                def verified_target():
+                    check_lock()
+                    stamp = archive._verified_target(plan, current)
+                    transfer._guard(plan, current, content=True)
+                    transfer._require(transfer._entry(archive._receipt_path(plan)) is None
+                                      and transfer._single(plan.destination) == stamp)
+                    transfer._allow(current)
+                    check_lock()
+                    return stamp
+
+                transfer._plan_guard(plan, current)
+                lock_path = transfer._journal(plan).with_suffix(".lock")
+                check_lock = locks.enter_context(transfer._read_only_file_lock(lock_path))
+                stamp = verified_target()
+            except (IntakeError, OSError):
+                raise unavailable() from None
+
+            held = True
+
+            def recheck():
+                try:
+                    transfer._allow(lambda: held)
+                    transfer._require(verified_target() == stamp)
+                    return True
+                except (IntakeError, OSError):
+                    raise unavailable() from None
+
+            placement = archive.Placement(item.key, item.rule, plan.destination, plan.output_revision, stamp)
+            try:
+                yield ArchiveResult(plan.operation_id, "retained", "requested_retention", placement), recheck
+            finally:
+                held = False
+
     def _archive_error(self, operation, error):
         if isinstance(error, PermissionError):
             raise ArchiveUnavailable(notice(operation, "unavailable", self._diagnostics, stage="admission")) from None
@@ -234,7 +296,7 @@ class Intake:
         error.notice = notice(operation, reason, self._diagnostics, stage="review")
         raise error from None
 
-    def _resume_archive(self, actor, approval_id):
+    def _load_approved_archive(self, actor, approval_id):
         if (not isinstance(actor, str) or not actor.strip()
                 or self._approved_archive is None or type(approval_id) is not str
                 or not re.fullmatch("[0-9a-f]{32}", approval_id)):
@@ -243,12 +305,19 @@ class Intake:
             preview = self._approved_archive(actor, approval_id)
         except Exception:
             raise PermissionError("Approved archive unavailable.") from None
-        if type(preview) is not Preview or preview.approval_id != approval_id:
+        if (type(preview) is not Preview or preview.approval_id != approval_id
+                or type(preview.receipt) is not Receipt or type(preview.receipt.assignment) is not Assignment
+                or type(preview.transfer) is not CopyPlan):
             raise PermissionError("Approved archive unavailable.")
         item = preview.receipt.assignment
         if item.action != "archive":
             raise PermissionError("Approved archive unavailable.")
         self._check(actor, item, copy=True)
+        return preview
+
+    def _resume_archive(self, actor, approval_id):
+        preview = self._load_approved_archive(actor, approval_id)
+        item = preview.receipt.assignment
 
         def current():
             return item.matches(self._lookup(item.key))
@@ -273,7 +342,8 @@ class Intake:
             return "removal_not_authorized"
         return _safe_scope(lambda: self._scope(actor, item, plan))
 
-    def _archive(self, actor, preview, current):
+    @staticmethod
+    def _archive_plan(preview):
         item = preview.receipt.assignment
         plan = preview.transfer
         if (preview.approval_id is None or str(plan.source) != str(item.source)
@@ -282,7 +352,11 @@ class Intake:
                 or ((plan.corrected is None) != (item.corrected_revision is None))
                 or plan.output_revision != (item.corrected_revision or item.revision)):
             raise IntakeError("Review this exact archive assignment and output.")
+        return plan
 
+    def _archive(self, actor, preview, current):
+        item = preview.receipt.assignment
+        plan = self._archive_plan(preview)
         reason = preview.retention_reason or self._retention_reason(actor, item, plan)
         scope_id = _key([preview.approval_id, preview.retention_reason, item.key, item.rule,
                          item.mode, item.keep_source, str(item.source), str(item.targets[0]),
