@@ -115,10 +115,12 @@ without opening another transaction or requesting another transfer lock.
 After an uncertain reply, use `confirm_only=True` to check the exact
 registered occurrence under both `register` and `read` rights. Open the
 existing catalog with `read_only=True` to keep the catalog open itself
-read-only. An exact write retry returns the same occurrence. This handoff
-leaves the source, target, transfer journal and other occurrences unchanged
-and makes the result available to the existing inventory and page-reference
-methods under their own permissions.
+read-only. A new occurrence may share a content group when the caller
+authorizes comparison of both occurrences and their bytes match. Each
+occurrence keeps its own location, provenance and access decision. An
+exact retry returns the same occurrence without comparing again or changing
+group membership. The source, target and transfer journal stay unchanged.
+Inventory and page-reference methods continue to require their own rights.
 
 ## Register a confirmed batch document
 

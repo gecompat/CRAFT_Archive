@@ -413,7 +413,7 @@ class Catalog:
                             self._admit(actor, ("register",), item)
                             self._admit(actor, ("read",), item)
                         else:
-                            self._register(actor, item, reconcile_groups=False, compare=False)
+                            self._register(actor, item, reconcile_groups=False)
                         self._confirm_registered(item)
                         self._path(item.entry)
                         if recheck() is not True:
@@ -673,7 +673,7 @@ class Catalog:
         entry = placement.as_entry(pages=len(provenance.pages), year=year, supplier=supplier)
         return Occurrence(entry, job, entry.path.name, provenance)
 
-    def _register(self, actor, item, *, reconcile_groups=True, compare=True):
+    def _register(self, actor, item, *, reconcile_groups=True):
         self._admit(actor, ("register",), item)
         entry = item.entry
         previous = self._fetch(entry.key)
@@ -686,7 +686,7 @@ class Catalog:
         self._verify(entry)
         if previous is not None and not reconcile_groups:
             return entry
-        groups = self._matching_groups(actor, item) if compare else set()
+        groups = self._matching_groups(actor, item)
         current = self._db.execute("SELECT content FROM occurrences WHERE key=?", (entry.key,)).fetchone()
         if current:
             groups.add(current[0])

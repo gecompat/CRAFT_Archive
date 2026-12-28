@@ -151,6 +151,59 @@ class SingleCatalogTests(unittest.TestCase):
         self.assertEqual(self.rows(), [("placement", original.operation_id)])
         self.assertEqual(self.files(), before)
 
+    def test_equal_bytes_share_content_only_on_an_authorized_first_registration(self):
+        for compare in (False, True):
+            with self.subTest(compare=compare):
+                suffix = "shared" if compare else "separate"
+                self.database = self.database.with_name(suffix + ".sqlite")
+                self.rights = {"register", "read", "provenance"}
+                if compare:
+                    self.rights.add("compare")
+                first, first_preview = self.transfer(suffix + "-first")
+                second, second_preview = self.transfer(suffix + "-second")
+                for intake, preview in ((first, first_preview), (second, second_preview)):
+                    self.assertEqual(intake.execute(self.actor, preview).status, "retained")
+                files = self.files()
+
+                def groups():
+                    # Group IDs are private evidence and never returned by the API.
+                    with closing(sqlite3.connect(self.database)) as db:
+                        return dict(db.execute("SELECT key, content FROM occurrences"))
+
+                with self.catalog() as catalog:
+                    first_entry = self.register(catalog, first.confirmed_archive(self.actor, first_preview.approval_id),
+                                                key="first", source="approved")
+                    second_entry = self.register(
+                        catalog, second.confirmed_archive(self.actor, second_preview.approval_id),
+                        key="second", source="other")
+                    self.assertNotEqual(first_entry.path, second_entry.path)
+                    self.assertEqual(catalog.inventory(self.actor, ("first", "second")), (first_entry,))
+                    with self.assertRaises(ArchiveUnavailable):
+                        catalog.resolve(self.actor, PageReference("second", self.digest, 1))
+                    self.approved_read_source = "other"
+                    self.assertEqual(catalog.inventory(self.actor, ("first", "second")), (second_entry,))
+                    original = groups()
+                    self.assertEqual(original.keys(), {"first", "second"})
+                    self.assertEqual(original["first"] == original["second"], compare)
+
+                    # Even a newly available compare grant cannot regroup a replay.
+                    self.rights.add("compare")
+                    with patch.object(catalog, "_matching_groups", side_effect=AssertionError("unexpected comparison")):
+                        retry = self.register(
+                            catalog, second.confirmed_archive(self.actor, second_preview.approval_id),
+                            key="second", source="other")
+                    self.assertEqual(retry, second_entry)
+                self.assertEqual(groups(), original)
+                with self.catalog(read_only=True) as catalog:
+                    with patch.object(catalog, "_matching_groups", side_effect=AssertionError("unexpected comparison")):
+                        observed = self.register(
+                            catalog, second.confirmed_archive(self.actor, second_preview.approval_id),
+                            key="second", source="other", confirm_only=True)
+                    self.assertEqual(observed, second_entry)
+                self.assertEqual(groups(), original)
+                self.assertEqual(self.files(), files)
+                self.approved_read_source = "approved"
+
     def test_registration_revocation_after_transfer_recheck_rolls_back(self):
         intake, preview = self.transfer("revoked")
         intake.execute(self.actor, preview)
