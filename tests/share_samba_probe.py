@@ -213,10 +213,14 @@ def run(root, craft, other, craft_password, other_password):
     require(store._inspect(source_path) == original, "Synthetic source identity or bytes changed.")
 
 
-def main():
+def require_disposable_container():
     require(os.geteuid() == 0 and Path("/.dockerenv").is_file() and socket.if_nameindex() == [(1, "lo")]
             and Path("/proc/1/comm").read_text().strip() in ("docker-init", "tini"),
             "Use a fresh disposable Docker container with --init and only loopback networking.")
+
+
+def main():
+    require_disposable_container()
     with TemporaryDirectory(prefix="archive-samba-probe-") as temp:
         root = Path(temp)
         config = prepare(root)
