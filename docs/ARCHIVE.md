@@ -100,6 +100,15 @@ verified destination, or confirms a completed removal from its receipt.
 After a review result preserve the journal and resolve the discrepancy
 before another action.
 
+For a read-only handoff of an explicitly retained source, use
+`with intake.confirmed_archive(actor, approval_id) as (result, recheck):`.
+The original approval, current inspection and copy rights, and the complete
+journal must still match. The context holds the existing transfer lock and
+verifies both file identities and revisions. The trusted caller holds its
+own approval and authority through the handoff and calls `recheck()` before
+committing the dependent operation. Keep the result private. This reader
+leaves unfinished transfers for a separately authorized reconciliation.
+
 A confirmed result returns `placement` with the stable key, applied rule,
 current path, stored revision and file stamp. Keep it private.
 `placement.as_entry(pages=2, year="2025", supplier="vendor-a")` attaches
