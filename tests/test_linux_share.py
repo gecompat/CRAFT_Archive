@@ -1,9 +1,11 @@
 """Exercise the gated adapter with a synthetic backing and independent Linux UID."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 import os
 from pathlib import Path
 import stat
+import struct
 import sys
 import tempfile
 import unittest
@@ -64,11 +66,12 @@ class LinuxBacking(unittest.TestCase):
             os.close(fd)
 
     @contextmanager
-    def as_writer(self):
+    def as_writer(self, *, uid=None, memberships=()):
         gid, groups = os.getegid(), os.getgroups()
-        os.setgroups([])
-        os.setegid(self.uid)
-        os.seteuid(self.uid)
+        principal = self.uid if uid is None else uid
+        os.setgroups(list(memberships))
+        os.setegid(principal)
+        os.seteuid(principal)
         try:
             yield
         finally:
@@ -125,7 +128,65 @@ class LinuxBacking(unittest.TestCase):
                              (after.st_ino, after.st_mtime_ns, after.st_ctime_ns))
         self.assertEqual(self.original.read_bytes(), PDF)
         self.assertEqual(output.read_bytes(), PDF)
-        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o444)
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o400)
+        with self.as_writer(uid=65532), self.assertRaises(PermissionError):
+            output.read_bytes()
+
+    def _acl(self, path, kind, entries):
+        raw = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+        os.setxattr(path, "system.posix_acl_" + kind, raw)
+
+    def test_only_the_nominated_group_can_read_by_exact_name(self):
+        reader, outsider, reader_gid = 65533, 65532, 49870
+        self.binding = replace(self.binding, reader_gid=reader_gid, groups=(reader_gid,))
+
+        def held():
+            return True
+
+        with self.modeled_capabilities(), self.as_writer(memberships=(reader_gid,)), self.open() as storage:
+            plan = ShareCopyPlan(self.binding.assignment, self.binding.destination_scope, "Source.pdf", "Target.pdf",
+                                 storage.review_source())
+            original_stage = storage.stage
+
+            def restrictive_umask(*args, **kwargs):
+                previous = os.umask(0o777)
+                try:
+                    return original_stage(*args, **kwargs)
+                finally:
+                    os.umask(previous)
+
+            with patch.object(storage, "stage", restrictive_umask):
+                receipt = execute_share_copy(plan, plan.approval, self.journal, storage, held=held)
+            self.assertEqual(receipt, confirm_share_copy(plan, plan.approval, self.journal, storage, held=held))
+        output = self.target / "Target.pdf"
+        info = output.stat()
+        self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)), (self.uid, reader_gid, 0o440))
+        with self.as_writer(uid=reader, memberships=(reader_gid,)):
+            self.assertFalse(os.access(self.target, os.R_OK, effective_ids=True))
+            self.assertEqual(output.read_bytes(), PDF)
+        with self.as_writer(uid=outsider):
+            self.assertTrue(os.access(self.target, os.W_OK | os.X_OK, effective_ids=True))
+            with self.assertRaises(PermissionError):
+                output.read_bytes()
+
+        # Keep the same 0440 mode but grant the outsider an unexpected named ACL entry.
+        self._acl(output, "access", ((1, 4, 0xffffffff), (2, 4, outsider), (4, 4, 0xffffffff),
+                                     (16, 4, 0xffffffff), (32, 0, 0xffffffff)))
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o440)
+        with self.modeled_capabilities(), self.as_writer(memberships=(reader_gid,)), self.open() as storage:
+            with self.assertRaises(CopyError):
+                confirm_share_copy(plan, plan.approval, self.journal, storage, held=held)
+
+    def test_refuses_setgid_and_default_acl_in_staging(self):
+        self.stage.chmod(0o2700)
+        with self.modeled_capabilities(), self.as_writer(), self.assertRaises(CopyError), self.open():
+            self.fail("A setgid staging directory was accepted.")
+        self.stage.chmod(0o700)
+        self._acl(self.stage, "default", ((1, 7, 0xffffffff), (2, 4, 65532), (4, 0, 0xffffffff),
+                                          (16, 4, 0xffffffff), (32, 0, 0xffffffff)))
+        with self.modeled_capabilities(), self.as_writer(), self.assertRaises(CopyError), self.open():
+            self.fail("A default staging ACL was accepted.")
+        self.assertEqual(list(self.stage.iterdir()), [])
 
     def test_refuses_unqualified_protection_and_replacements(self):
         with patch.object(backing, "_ext4", return_value=False), self.as_writer(), self.assertRaises(CopyError), self.open():
@@ -133,6 +194,8 @@ class LinuxBacking(unittest.TestCase):
         with self.modeled_capabilities(), self.as_writer():
             with self.assertRaises(CopyError), self.open(attest=lambda *_: True):
                 self.fail("An unbound authority was accepted.")
+            with self.assertRaises(CopyError), self.open(binding=replace(self.binding, reader_gid=49870)):
+                self.fail("A reader group outside the bound service groups was accepted.")
             with self.open() as storage:
                 self.approved = False
                 with self.assertRaises(CopyError):

@@ -74,10 +74,23 @@ process exit. An unsupported platform or a changed binding stops the operation.
   directory-sync staging subdirectory on the same mount. Use trusted owners other
   than the service UID for the sticky target and its parent, and
   protect the parent against replacement by other writers. The input must be
-  non-writable by the service at the directory level. The adapter opens the
-  exact regular source read-only without atime updates. It stages the bytes
-  privately, synchronizes the staged file and publishes with
-  `renameat2(RENAME_NOREPLACE)`. The adapter does not set ACLs or directory flags.
+  non-writable by the service at the directory level. Check the effective
+  service UID and source mount from the final service namespace before using
+  the adapter. If the service does not own the source inode, its input bind
+  must be read-only or run on a noatime mount. A writable relatime or
+  strictatime mount does not qualify for a foreign-owned source. The adapter
+  opens the exact source read-only without atime updates, synchronizes the
+  staged file and publishes with `renameat2(RENAME_NOREPLACE)`.
+- The new output is private by default (service owner and mode `0400`).
+  To grant read access, explicitly approve a separate `Protection.reader_gid`
+  and put that group in the attested service supplementary groups. This
+  yields service-owned output with exactly that group and mode `0440`.
+  Attest the group's effective member identities, including Samba mappings.
+  Check a nominated reader and a nonmember who can traverse the target and
+  knows the exact output name. Stage ownership and mode must be exactly
+  private. A setgid stage or stage access/default ACL is refused. The
+  adapter rejects an output access ACL and checks owner, group and mode
+  again on readback. It never sets ACLs or directory flags.
 - Supply an independently authenticated and held `attest(binding, mounts)`
   operation that returns the exact approved `Protection` when it confirms the
   live mount IDs and effective permissions. It must cover external local
@@ -92,8 +105,8 @@ process exit. An unsupported platform or a changed binding stops the operation.
   and effective share protection require separate qualification before use.
 
 `test_linux_share.py` checks platform refusal and supports an isolated Linux
-test with two effective identities, real descriptors and exclusive rename.
-That test models the casefold and directory-sync capabilities in its positive
+test with distinct service, reader and traverser effective identities, real
+descriptors and exclusive rename. That test models the casefold and directory-sync capabilities in its positive
 case. Qualify those capabilities on the actual disposable backing separately.
 
 ### Linux backing with concurrent SMB writers

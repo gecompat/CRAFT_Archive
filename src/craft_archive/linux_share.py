@@ -4,6 +4,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 import ctypes
 from dataclasses import dataclass
+import errno
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -46,6 +47,7 @@ class Protection:
     groups: tuple[int, ...]
     target_owner: int
     parent_owner: int
+    reader_gid: int | None = None
 
 
 def _linux():
@@ -132,6 +134,16 @@ def _regular(fd):
     return info
 
 
+def _without_acl(fd, kind):
+    try:
+        os.getxattr(fd, "system.posix_acl_" + kind)
+    except OSError as error:
+        if error.errno == errno.ENODATA:
+            return
+        raise
+    _require(False, "Share staging or output has an unexpected access policy. Reconfirm the storage binding.")
+
+
 def _version(info):
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode, info.st_nlink, info.st_uid, info.st_gid
 
@@ -174,6 +186,8 @@ class LinuxShareStorage:
                  and not os.access(_proc(target), os.R_OK, effective_ids=True)
                  and os.access(_proc(target), os.W_OK | os.X_OK, effective_ids=True)
                  and not os.access(_proc(source), os.W_OK, effective_ids=True))
+        _without_acl(stage, "access")
+        _without_acl(stage, "default")
         _require(_identity(self._metadata, self._route) == _identity(target, self._route)
                  and _flags(self._metadata) & (_CASEFOLD | _DIRSYNC) == _CASEFOLD | _DIRSYNC
                  and _flags(stage) & _DIRSYNC)
@@ -251,6 +265,19 @@ class LinuxShareStorage:
         self._plan(plan)
         return self._entry(self._dirs[2], self._stage_name(nonce))
 
+    def _output_access(self):
+        reader = self._binding.reader_gid
+        if reader is None:
+            return self._binding.gid, 0o400
+        return reader, 0o440
+
+    def _private_output(self, fd):
+        info = _regular(fd)
+        gid, mode = self._output_access()
+        _require((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (self._binding.uid, gid, mode),
+                 "Share output ownership or access policy changed. Reconcile before retrying.")
+        _without_acl(fd, "access")
+
     def stage(self, plan, nonce, *, check):
         self._plan(plan)
         name = self._stage_name(nonce)
@@ -258,6 +285,7 @@ class LinuxShareStorage:
         flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_NOATIME
         fd = os.open(name, flags, 0o600, dir_fd=self._dirs[2])
         try:
+            _without_acl(fd, "access")
             read = 0
             while data := os.pread(self._source, _CHUNK, read):
                 read += len(data)
@@ -267,7 +295,11 @@ class LinuxShareStorage:
                     written = os.write(fd, remaining)
                     _require(written > 0)
                     remaining = remaining[written:]
-            os.fchmod(fd, 0o444)
+            gid, mode = self._output_access()
+            if os.fstat(fd).st_gid != gid:
+                os.fchown(fd, -1, gid)
+            os.fchmod(fd, mode)
+            self._private_output(fd)
             os.fsync(fd)
             result = self._inspect(fd)
             _require((result.revision, result.size) == (plan.source.revision, plan.source.size))
@@ -281,13 +313,14 @@ class LinuxShareStorage:
         fd = _named(directory, name)
         _require(fd is not None)
         try:
-            info = _regular(fd)
-            _require(info.st_uid == self._binding.uid and stat.S_IMODE(info.st_mode) == 0o444
-                     and _identity(fd, self._route)[1] == _identity(directory, self._route)[1])
+            _regular(fd)
+            _require(_identity(fd, self._route)[1] == _identity(directory, self._route)[1])
             reader = os.open(_proc(fd), os.O_RDONLY | os.O_NOATIME | os.O_NONBLOCK)
             try:
                 _require(_identity(fd, self._route) == _identity(reader, self._route))
+                self._private_output(reader)
                 yield reader
+                self._private_output(reader)
             finally:
                 os.close(reader)
         finally:
@@ -336,6 +369,10 @@ def open_linux_share(source: Path, target: Path, staging: Path, *, target_metada
                  and _filename(source_name) and _filename(destination_name)
                  and all(isinstance(path, Path) for path in (source, target, staging))
                  and staging.parent == target and target != target.parent)
+        reader = binding.reader_gid
+        _require(reader is None or (type(reader) is int and 0 < reader < 2**32 - 1
+                 and reader != binding.gid and reader in binding.groups),
+                 "An independently approved Share output reader group is required.")
         paths = (source, target, staging, target.parent)
         dirs = []
         for path in paths:
