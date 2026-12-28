@@ -7,6 +7,46 @@ metadata extraction, page transformation, move or source cleanup is included.
 
 For a separate authorized removal phase and a confirmed placement receipt, see the [single-file archive exercise](ARCHIVE.md).
 
+## Share copy contract
+
+`craft_archive.share_transfer` supplies the single-copy journal and recovery
+contract for a separately qualified storage adapter. The application resolves
+the approved assignment and opens its storage bindings. It builds a
+`ShareCopyPlan` for one complete PDF using the observed source identity, digest
+and size, then obtains the operator's confirmation of that exact plan. Supply
+the independently confirmed `plan.approval` to `execute_share_copy`. Use
+`confirm_share_copy` for a read-only check after a lost reply. Both methods
+return the same reduced receipt when they confirm the same published object.
+
+- Hold current request authority for the full operation. Execution requires
+  source access and the specific destination publication rights. Confirmation
+  requires source access and readback authority for this exact output. The
+  `ShareStorage` adapter also holds and validates the bound source object,
+  directories and mounts, including immediately before staging and publication.
+  The hold protects verified objects through the final check or detects any
+  intervening modification and refuses confirmation.
+- Keep one shared journal for the destination collision domain in a separate,
+  private local directory. All participating jobs addressing the same physical
+  destination use the same domain and journal, including after a remount.
+  Protect the directory and its ancestors against replacement and use a
+  restrictive ACL on Windows.
+- Qualify exclusive staging within the approved destination area, verification
+  of full bytes, and an atomic no-replace move preserving the staged object's
+  identity. The move removes the private staging name and makes only the one
+  confirmed destination name visible. The adapter verifies its own durable
+  output by identity and exact name, without enumerating the destination or
+  changing the source. Identity must distinguish equal-byte replacements.
+- Following an uncertain publication, retry the same plan or use read-only
+  confirmation. A recorded staged object can be published by execution if the
+  destination remains unoccupied. An unrecorded staging object, missing
+  completed output or conflicting destination requires reconciliation. The
+  transfer preserves those objects for review.
+
+The included tests qualify the contract against disposable local files on
+Windows and Linux. A Share storage adapter must separately qualify these
+filesystem, permission and recovery guarantees on its supported share before
+any real use.
+
 ## Establish the boundary first
 
 - Use existing private directories on a local filesystem with stable file
