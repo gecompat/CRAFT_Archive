@@ -97,6 +97,31 @@ its location. Page-limited readers use the separate scan review interface.
   original verified receipt. This is a separate transaction from the move.
   Replaying an already applied receipt leaves the entry unchanged.
 
+## Register a confirmed single-file placement
+
+For an unchanged whole file with explicit source retention, call
+`register_confirmed_archive(actor, confirmation, key=..., provenance=...,
+year=..., supplier=..., before_commit=...)`. The trusted application provides
+the unentered [retention confirmation](ARCHIVE.md#read-the-result-and-reconcile)
+with its existing transfer lock. Keep the area and current authority held
+through return. Bind the occurrence key to the approved filing and use
+the same key on retry. Supply the verified source revision, full physical
+page order starting at page 1, and approved classification. The catalog
+derives the job from the confirmed transfer and rechecks the placement
+and registration right before the SQLite commit. The trusted
+`before_commit` callback confirms the current approval and authority
+without opening another transaction or requesting another transfer lock.
+
+After an uncertain reply, use `confirm_only=True` to check the exact
+registered occurrence under both `register` and `read` rights. Open the
+existing catalog with `read_only=True` to keep the catalog open itself
+read-only. A new occurrence may share a content group when the caller
+authorizes comparison of both occurrences and their bytes match. Each
+occurrence keeps its own location, provenance and access decision. An
+exact retry returns the same occurrence without comparing again or changing
+group membership. The source, target and transfer journal stay unchanged.
+Inventory and page-reference methods continue to require their own rights.
+
 ## Register a confirmed batch document
 
 For a shared scan with its original still available, the trusted application
