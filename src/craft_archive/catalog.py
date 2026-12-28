@@ -375,6 +375,77 @@ class Catalog:
             item = self._registration(placement, job, provenance, year, supplier)
             return self._register(actor, item)
 
+    def register_confirmed_archive(self, actor, confirmation, *, key, provenance, year, supplier,
+                                   before_commit, confirm_only=False):
+        """Register one verified whole-file placement or read back its exact row.
+
+        The trusted application supplies an unentered context that yields
+        the retained ArchiveResult and its live recheck. Keep the area and
+        authority bound through return. The context must hold the original
+        transfer lock. Supply the approved stable occurrence key, complete
+        one-based source pages and classification from the application.
+        Readback also requires current read access to that occurrence.
+        before_commit must confirm the same live authority without reentry.
+        """
+        operation = "register_confirmed_archive"
+        commit_attempted = False
+        with self._failures(operation):
+            if (not _identifier(key) or type(provenance) is not Provenance
+                    or type(confirm_only) is not bool or not callable(before_commit)
+                    or not callable(getattr(confirmation, "__enter__", None))
+                    or not callable(getattr(confirmation, "__exit__", None))):
+                raise _Unavailable
+            try:
+                with confirmation as proof:
+                    if type(proof) is not tuple or len(proof) != 2:
+                        raise _Unavailable
+                    result, recheck = proof
+                    if (type(result) is not archive.ArchiveResult or type(result.placement) is not archive.Placement
+                            or result.status != "retained" or result.reason != "requested_retention"
+                            or not _hex_id(result.operation_id, 64) or not callable(recheck)
+                            or provenance.revision != result.placement.revision
+                            or any(page != index for index, page in enumerate(provenance.pages, 1))):
+                        raise _Unavailable
+                    placement = replace(result.placement, key=key)
+                    item = self._registration(placement, result.operation_id, provenance, year, supplier)
+                    with self._transaction(write=not confirm_only):
+                        if confirm_only:
+                            self._admit(actor, ("register",), item)
+                            self._admit(actor, ("read",), item)
+                        else:
+                            self._register(actor, item, reconcile_groups=False, compare=False)
+                        self._confirm_registered(item)
+                        self._path(item.entry)
+                        if recheck() is not True:
+                            raise _Unavailable
+                        self._admit(actor, ("register",), item)
+                        if confirm_only:
+                            self._admit(actor, ("read",), item)
+                        try:
+                            approved = before_commit()
+                        except PermissionError:
+                            raise _Unavailable from None
+                        except Exception:
+                            raise self._error(operation, "catalog_unconfirmed", stage="commit_check") from None
+                        if approved is not True:
+                            raise _Unavailable
+                        commit_attempted = not confirm_only
+                        return item.entry
+            except (PermissionError, transfer.CopyError):
+                if commit_attempted:
+                    raise self._error(operation, "catalog_unconfirmed", stage="commit") from None
+                raise _Unavailable from None
+
+    def _confirm_registered(self, item):
+        entry = item.entry
+        row = self._db.execute("""
+            SELECT o.job, o.location, o.metadata, c.digest, c.size
+            FROM occurrences AS o JOIN contents AS c ON c.id=o.content
+            WHERE o.key=?
+        """, (entry.key,)).fetchone()
+        if row != (item.job, str(entry.path).casefold(), _encode(item), entry.revision, entry.stamp[2]):
+            raise _Unavailable
+
     def register_batch_document(self, actor, batch, approval_id, *, year, supplier):
         """Register only an already completed document under its current approval."""
         with self._failures("register_batch_document", unconfirmed="handoff_unconfirmed"):
@@ -602,7 +673,7 @@ class Catalog:
         entry = placement.as_entry(pages=len(provenance.pages), year=year, supplier=supplier)
         return Occurrence(entry, job, entry.path.name, provenance)
 
-    def _register(self, actor, item, *, reconcile_groups=True):
+    def _register(self, actor, item, *, reconcile_groups=True, compare=True):
         self._admit(actor, ("register",), item)
         entry = item.entry
         previous = self._fetch(entry.key)
@@ -615,7 +686,7 @@ class Catalog:
         self._verify(entry)
         if previous is not None and not reconcile_groups:
             return entry
-        groups = self._matching_groups(actor, item)
+        groups = self._matching_groups(actor, item) if compare else set()
         current = self._db.execute("SELECT content FROM occurrences WHERE key=?", (entry.key,)).fetchone()
         if current:
             groups.add(current[0])
