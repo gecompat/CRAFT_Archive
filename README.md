@@ -10,6 +10,7 @@ Imagine scanning two letters in one batch. The operator checks the page order an
 
 | Task | What happens in the pilot |
 | --- | --- |
+| Reconcile a watched input | The caller supplies one confirmed assignment. A private journal lets a new process recover the same acknowledgement after a missed event or lost response. [Watched inputs](docs/PILOT.md#acknowledge-a-watched-input-after-restart) |
 | Copy an incoming scan | The caller supplies the approved whole file, expected revision and destination. The pilot refuses incomplete input or conflicting destinations, verifies the copy and leaves the original in place. [Copy exercise](docs/PILOT.md) |
 | Archive reviewed letters from one shared scan | Store approved letters while other pages await review. Keep the shared input until every required placement and removal condition is verified. [Batch exercise](docs/BATCHES.md) |
 | Archive one approved file | Verify the stored output before separately authorizing removal. Keep the source on request or when safe removal cannot be confirmed. [Single-file archive exercise](docs/ARCHIVE.md) |

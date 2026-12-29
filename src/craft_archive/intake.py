@@ -136,6 +136,18 @@ class Intake:
         return self._inspect(actor, key, watched=True)
 
     def _inspect(self, actor, key, *, watched):
+        receipt = self._inspect_receipt(actor, key, watched=watched)
+        item, stamp = receipt.assignment, receipt.source_stamp
+        with self._lock:
+            identity = actor, key
+            prior = self._receipts.get(identity)
+            if prior and item.matches(prior.assignment) and prior.source_stamp == stamp:
+                return None
+            self._previews.pop(identity, None)
+            self._receipts[identity] = receipt
+            return receipt
+
+    def _inspect_receipt(self, actor, key, *, watched):
         item = self._lookup(key)
         admitted = self._check(actor, item)
         if watched and item.mode != "watched":
@@ -148,14 +160,7 @@ class Intake:
             raise Pending("The input does not match the confirmed revision.")
         if not item.matches(self._lookup(key)):
             raise IntakeError("Assignment changed.")
-        with self._lock:
-            identity = actor, key
-            prior = self._receipts.get(identity)
-            if prior and item.matches(prior.assignment) and prior.source_stamp == stamp:
-                return None
-            self._previews.pop(identity, None)
-            self._receipts[identity] = receipt = Receipt(item, stamp)
-            return receipt
+        return Receipt(item, stamp)
 
     def _guard(self, actor, receipt, preview=None):
         item = receipt.assignment
