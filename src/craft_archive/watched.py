@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from . import transfer
-from .intake import Intake, Pending, Receipt
+from .intake import Intake, IntakeError, Pending, Receipt
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,14 @@ class WatchedIntake:
         return self._accept(actor, key)
 
     def _accept(self, actor, key):
-        receipt = self._intake._inspect_receipt(actor, key, watched=True)
+        try:
+            with transfer._errors(IntakeError):
+                receipt = self._intake._inspect_receipt(actor, key, watched=True)
+                return self._acknowledge(actor, receipt)
+        except PermissionError:
+            raise PermissionError("Assignment unavailable.") from None
+
+    def _acknowledge(self, actor, receipt):
         assignment = receipt.assignment
         identity = transfer._key([actor, assignment.key, str(assignment.source), assignment.rule,
                                   assignment.revision, assignment.mode, assignment.action,
@@ -71,32 +78,35 @@ class WatchedIntake:
         record = {"schema": 1, "kind": "watched-intake", "receipt": identity}
         expected = json.dumps(record).encode("ascii")
 
-        with transfer._errors():
-            journal.verify(assignment.source)
-            with transfer._read_only_file_lock(journal.lock) as check_lock:
-                def check():
-                    check_lock()
-                    journal.verify(assignment.source)
-                    self._intake._check(actor, assignment)
-                    if transfer._single(assignment.source) != receipt.source_stamp:
-                        raise Pending("The input changed. Confirm its current revision again.")
-                    self._intake._check(actor, assignment)
+        journal.verify(assignment.source)
+        with transfer._read_only_file_lock(journal.lock) as check_lock:
+            def check_source():
+                if transfer._entry(assignment.source) != receipt.source_stamp:
+                    raise Pending("The input changed. Confirm its current revision again.")
 
-                check()
-                new = transfer._entry(path) is None
-                if new:
-                    def check_new():
-                        check()
-                        transfer._require(transfer._entry(path) is None,
-                                          "The receipt already exists. Reconcile this input again.")
+            def check():
+                check_lock()
+                journal.verify(assignment.source)
+                self._intake._check(actor, assignment)
+                check_source()
+                self._intake._check(actor, assignment)
+                check_source()
 
-                    transfer._replace_record(path, record, journal.identity, check_new)
-                stamp = transfer._single(path)
-                with transfer._open(path, "rb") as stream:
-                    transfer._require(transfer._descriptor(stream) == stamp and
-                                      stream.read(len(expected) + 1) == expected and
-                                      transfer._descriptor(stream) == stamp,
-                                      "The intake receipt is unconfirmed. Verify the journal before retrying.")
-                transfer._require(transfer._single(path) == stamp)
-                check()
-                return WatchedAcceptance(receipt, identity, new)
+            check()
+            new = transfer._entry(path) is None
+            if new:
+                def check_new():
+                    check()
+                    transfer._require(transfer._entry(path) is None,
+                                      "The receipt already exists. Reconcile this input again.")
+
+                transfer._replace_record(path, record, journal.identity, check_new)
+            stamp = transfer._single(path)
+            with transfer._open(path, "rb") as stream:
+                transfer._require(transfer._descriptor(stream) == stamp and
+                                  stream.read(len(expected) + 1) == expected and
+                                  transfer._descriptor(stream) == stamp,
+                                  "The intake receipt is unconfirmed. Verify the journal before retrying.")
+            transfer._require(transfer._single(path) == stamp)
+            check()
+            return WatchedAcceptance(receipt, identity, new)

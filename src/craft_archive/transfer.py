@@ -72,9 +72,11 @@ def _allow(authorize):
 
 
 @contextmanager
-def _errors():
+def _errors(*passthrough):
     try:
         yield
+    except passthrough:
+        raise
     except (CopyError, PermissionError) as error:
         if isinstance(error, CopyError) or error.filename is None:
             raise

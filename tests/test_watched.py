@@ -1,6 +1,7 @@
 """Exercise named watched acknowledgements with a real private journal."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -65,6 +66,64 @@ class WatchedIntakeTests(unittest.TestCase):
         recovered = self.start().observe("operator", "scan")
         self.assertEqual(recovered, replace(accepted, new=False))
         self.assertEqual([p.name for p in self.records()], [f"intake-{accepted.reference}.json"])
+        self.assertEqual(self.source.read_bytes(), b"synthetic watched intake")
+
+    def test_missing_and_foreign_assignments_are_indistinguishable(self):
+        watched = self.start()
+        for call in (watched.observe, watched.reconcile):
+            with self.subTest(call=call.__name__):
+                failures = []
+                for actor, key in (("operator", "missing"), ("other", "scan")):
+                    with self.assertRaises(PermissionError) as denied:
+                        call(actor, key)
+                    failures.append(denied.exception.args)
+                self.assertEqual(failures[0], failures[1])
+        self.assertEqual(self.records(), [])
+
+    def replace_source(self):
+        replacement = self.source.with_suffix(".tmp")
+        replacement.write_bytes(self.source.read_bytes())
+        replacement.replace(self.source)
+
+    def test_stamp_change_under_the_journal_hold_is_pending(self):
+        original_lock = transfer._read_only_file_lock
+
+        @contextmanager
+        def lock_with_replaced_source(path):
+            with original_lock(path) as check:
+                self.replace_source()
+                yield check
+
+        with patch.object(transfer, "_read_only_file_lock", lock_with_replaced_source):
+            with self.assertRaises(Pending):
+                self.start().observe("operator", "scan")
+        self.assertEqual(self.records(), [])
+
+    def test_final_authority_callback_cannot_replace_the_confirmed_source(self):
+        publish = transfer._replace_record
+        published = False
+        checks_after_publish = 0
+
+        def mark_published(*args):
+            nonlocal published
+            publish(*args)
+            published = True
+
+        def authorize(actor, assignment, actions):
+            nonlocal checks_after_publish
+            self.assertEqual((actor, assignment, actions), ("operator", self.item, ("inspect",)))
+            if published:
+                checks_after_publish += 1
+                if checks_after_publish == 2:
+                    self.replace_source()
+            return True
+
+        watched = WatchedIntake(lambda key: self.item if key == "scan" else None, authorize, self.journal)
+        with patch.object(transfer, "_replace_record", mark_published):
+            with self.assertRaises(Pending):
+                watched.observe("operator", "scan")
+        self.assertEqual(checks_after_publish, 2)
+        self.assertEqual(len(self.records()), 1)
         self.assertEqual(self.source.read_bytes(), b"synthetic watched intake")
 
     def test_lost_reply_is_recovered_in_a_new_process(self):
@@ -161,9 +220,7 @@ print(json.dumps([original.new, original.reference, original.receipt.assignment.
     def test_replaced_source_and_replaced_lock_are_distinct(self):
         watched = self.start()
         initial = watched.observe("operator", "scan")
-        replacement = self.source.with_suffix(".tmp")
-        replacement.write_bytes(self.source.read_bytes())
-        replacement.replace(self.source)
+        self.replace_source()
         different = watched.reconcile("operator", "scan")
         self.assertTrue(different.new)
         self.assertNotEqual(different.reference, initial.reference)
