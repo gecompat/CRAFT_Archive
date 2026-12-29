@@ -158,6 +158,13 @@ class BatchArchive:
         return archive.Placement(transfer._key([self._source.key, approval.letter]),
                                  approval.rule, approval.target, approval.revision, stamp)
 
+    def _current_document(self, actor, approved, origins):
+        if not self._current(approved.layout):
+            return False
+        active = self._approval(actor, approved.approval_id, DocumentApproval)
+        return (active == approved and str(active.target) == str(approved.target)
+                and self._allowed(actor, active, origins, ("inspect", "copy")))
+
     @contextmanager
     def _confirmed_document(self, actor, approval_id, *, expected=None, existing_lock=False):
         """Check the existing deposit without publishing or resuming a transfer."""
@@ -176,18 +183,20 @@ class BatchArchive:
                 def current():
                     return self._current(approved.layout)
 
+                def current_approval():
+                    return self._current_document(actor, approved, origins)
+
                 # A missing copy record is not a request to create a new destination.
-                transfer._plan_guard(plan, current)
+                transfer._plan_guard(plan, current_approval)
                 record = transfer._record(plan)
                 transfer._require(record and record["phase"] == "complete")
 
                 def verified_stamp():
-                    active = self._approval(actor, approval_id, DocumentApproval)
-                    transfer._allow(lambda: active == approved and str(active.target) == str(approved.target)
-                                    and self._allowed(actor, active, origins, ("inspect", "copy")))
+                    transfer._allow(current_approval)
                     target = archive._verified_target(plan, current)
                     transfer._guard(plan, current, content=True)
                     transfer._require(transfer._single(plan.destination) == target)
+                    transfer._allow(current_approval)
                     return target
 
                 lock = (transfer._read_only_file_lock(transfer._journal(plan).with_suffix(".lock"))
@@ -225,9 +234,10 @@ class BatchArchive:
                 approved = self._approval(actor, approval_id, DocumentApproval)
                 pages, layout = self._layout(approved.layout)
                 plan = self._document(actor, approved, pages, layout, approved.layout)
+                _, origins = self._selection(approved, pages, layout, approved.layout)
 
                 def current():
-                    return self._current(approved.layout)
+                    return self._current_document(actor, approved, origins)
 
                 transfer._plan_guard(plan, current)
                 with transfer._lock(plan):
@@ -235,6 +245,7 @@ class BatchArchive:
                     transfer._execute_locked(plan, current)
                     target = archive._verified_target(plan, current)
                     transfer._guard(plan, current, content=True)
+                    transfer._allow(current)
                     return BatchResult("stored", self._placement(approved, target))
         except PermissionError:
             if started:

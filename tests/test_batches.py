@@ -237,6 +237,90 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(stat.st_ino, result.placement.path.stat().st_ino)
         self.assertTrue(self.source.path.exists())
 
+    def test_changed_approval_before_publication_preserves_staging_and_source(self):
+        key = self.approve("first")
+        approved = self.records[key]
+        publish = transfer._publish
+
+        def reassign(plan, record, integrity):
+            self.records[key] = replace(approved, rule="changed-rule")
+            return publish(plan, record, integrity)
+
+        with patch.object(transfer, "_publish", reassign):
+            result = self.store(key)
+        self.assertEqual((result.status, result.reason, result.placement), ("review", "reconcile_storage", None))
+        self.assertFalse(approved.target.exists())
+        staged, = self.root.iterdir()
+        self.assertEqual(staged.read_bytes(), approved.output)
+        staged_stamp = staged.stat()
+        self.assertEqual(self.source.path.read_bytes(), self.data)
+
+        self.records[key] = approved
+        result = self.store(key)
+        self.assertEqual(result.status, "stored")
+        self.assertEqual(result.placement.path.stat().st_ino, staged_stamp.st_ino)
+        self.assertEqual(tuple(self.root.iterdir()), (approved.target,))
+        self.assertEqual(transfer._single(self.source.path), self.source.stamp)
+        self.assertEqual(self.source.path.read_bytes(), self.data)
+
+    def test_revocation_after_publication_keeps_the_output_without_a_receipt(self):
+        key = self.approve("first")
+        approved = self.records[key]
+        publish = transfer._publish
+
+        def revoke(plan, record, integrity):
+            publish(plan, record, integrity)
+            self.rights.remove(2)
+
+        with patch.object(transfer, "_publish", revoke):
+            result = self.store(key)
+        self.assertEqual((result.status, result.reason, result.placement), ("review", "reconcile_storage", None))
+        stamp = approved.target.stat()
+        self.assertEqual(approved.target.read_bytes(), approved.output)
+        before = {path: (path.stat().st_ino, path.read_bytes())
+                  for folder in (self.root, self.journal) for path in folder.iterdir()}
+
+        self.restart(INITIAL, pending=(6, 7, 8))
+        renewed = self.approve("first")
+        denied = self.store(renewed)
+        missing = self.store(uuid4().hex)
+        self.assertEqual(denied, missing)
+        self.assertEqual(denied.notice.message, missing.notice.message)
+        with self.assertRaises(PermissionError), self.batch._confirmed_document("operator", renewed, existing_lock=True):
+            self.fail("Revoked confirmation returned evidence")
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes())
+                          for folder in (self.root, self.journal) for path in folder.iterdir()}, before)
+        self.assertEqual(self.source.path.read_bytes(), self.data)
+
+        self.rights.add(2)
+        result = self.store(renewed)
+        self.assertEqual(result.status, "stored")
+        self.assertEqual(result.placement.path.stat().st_ino, stamp.st_ino)
+        self.assertEqual(tuple(self.root.iterdir()), (approved.target,))
+        self.assertEqual(transfer._single(self.source.path), self.source.stamp)
+        self.assertEqual(self.source.path.read_bytes(), self.data)
+
+    def test_read_only_confirmation_rechecks_rights_after_target_verification(self):
+        key = self.approve("first")
+        original = self.store(key)
+        self.assertEqual(original.status, "stored")
+        before = {path: (path.stat().st_ino, path.read_bytes())
+                  for folder in (self.root, self.journal) for path in folder.iterdir()}
+        verify = archive._verified_target
+
+        def revoke(plan, integrity):
+            target = verify(plan, integrity)
+            self.rights.remove(2)
+            return target
+
+        with (patch.object(archive, "_verified_target", revoke), self.assertRaises(PermissionError),
+              self.batch._confirmed_document("operator", key, existing_lock=True)):
+            self.fail("Revoked confirmation returned evidence")
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes())
+                          for folder in (self.root, self.journal) for path in folder.iterdir()}, before)
+        self.assertEqual(transfer._single(self.source.path), self.source.stamp)
+        self.assertEqual(self.source.path.read_bytes(), self.data)
+
     def test_source_replacement_and_unapproved_bytes(self):
         item = self.approve("first")
         self.records[item] = replace(self.records[item], output=b"unreviewed data")
