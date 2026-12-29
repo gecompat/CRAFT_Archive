@@ -201,7 +201,7 @@ class BatchArchive:
 
                 lock = (transfer._read_only_file_lock(transfer._journal(plan).with_suffix(".lock"))
                         if existing_lock else transfer._lock(plan))
-                locks.enter_context(lock)
+                verify_lock = locks.enter_context(lock)
                 stamp = verified_stamp()
                 evidence = _ConfirmedDocument(self._placement(approved, stamp), plan.operation_id,
                                               self._source, origins)
@@ -209,6 +209,8 @@ class BatchArchive:
             def confirm():
                 with transfer._errors():
                     transfer._require(verified_stamp() == stamp)
+                    if existing_lock:
+                        verify_lock()
 
             # The lock spans the catalog commit, but its errors belong to the catalog.
             yield evidence, confirm

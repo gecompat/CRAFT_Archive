@@ -1,5 +1,6 @@
 """Synthetic batch completion and safe diagnostic boundary checks."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -316,6 +317,37 @@ class BatchTests(unittest.TestCase):
         with (patch.object(archive, "_verified_target", revoke), self.assertRaises(PermissionError),
               self.batch._confirmed_document("operator", key, existing_lock=True)):
             self.fail("Revoked confirmation returned evidence")
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes())
+                          for folder in (self.root, self.journal) for path in folder.iterdir()}, before)
+        self.assertEqual(transfer._single(self.source.path), self.source.stamp)
+        self.assertEqual(self.source.path.read_bytes(), self.data)
+
+    def test_read_only_confirmation_checks_live_lock_before_returning(self):
+        key = self.approve("first")
+        self.assertEqual(self.store(key).status, "stored")
+        (self.journal / "unrelated.lock").write_bytes(b"fictional independent lock")
+        before = {path: (path.stat().st_ino, path.read_bytes())
+                  for folder in (self.root, self.journal) for path in folder.iterdir()}
+        read_only_lock = transfer._read_only_file_lock
+        valid = True
+
+        @contextmanager
+        def lock(path):
+            with read_only_lock(path) as verify:
+                def verify_identity():
+                    verify()
+                    if not valid:
+                        raise transfer.CopyError("Synthetic lock identity change.")
+
+                yield verify_identity
+
+        with patch.object(transfer, "_read_only_file_lock", lock):
+            with self.batch._confirmed_document("operator", key, existing_lock=True) as (_, confirm):
+                confirm()
+                valid = False
+                with self.assertRaisesRegex(transfer.CopyError, "Synthetic lock identity change"):
+                    confirm()
+
         self.assertEqual({path: (path.stat().st_ino, path.read_bytes())
                           for folder in (self.root, self.journal) for path in folder.iterdir()}, before)
         self.assertEqual(transfer._single(self.source.path), self.source.stamp)
