@@ -281,6 +281,54 @@ class LinuxBacking(unittest.TestCase):
         finally:
             os.close(replacement)
 
+    def test_metadata_reply_lost_on_either_side_of_publication(self):
+        output = self.target / "Target.pdf"
+        lost = False
+
+        def recheck():
+            if lost:
+                raise TimeoutError
+            return True
+
+        with self.modeled_capabilities(), self.as_writer():
+            with self.open():
+                pass
+            reader = backing.TargetMetadataCheck(self.binding, self.mounts, recheck)
+            with self.open(target_metadata_fd=None, target_metadata_check=reader) as storage:
+                plan = ShareCopyPlan(self.binding.assignment, self.binding.destination_scope, "Source.pdf", "Target.pdf",
+                                     storage.review_source())
+                args = plan, plan.approval, self.journal, storage
+
+                def lose_at(step):
+                    original = getattr(storage, step)
+
+                    def interrupt(*a, **kw):
+                        nonlocal lost
+                        lost = True
+                        return original(*a, **kw)
+
+                    with patch.object(storage, step, interrupt), self.assertRaises(CopyError):
+                        execute_share_copy(*args, held=lambda: True)
+                    self.assertTrue(lost)
+
+                lose_at("publish")
+                self.assertFalse(output.exists())
+                staged, = self.stage.iterdir()
+                inode = staged.stat().st_ino
+                lost = False
+                lose_at("verify_published")
+                before = output.stat()
+                self.assertEqual(inode, before.st_ino)
+                with self.assertRaises(CopyError):
+                    confirm_share_copy(*args, held=lambda: True)
+                lost = False
+                self.assertEqual(confirm_share_copy(*args, held=lambda: True).operation, plan.approval)
+                after = output.stat()
+                self.assertEqual((before.st_ino, before.st_mtime_ns, before.st_ctime_ns),
+                                 (after.st_ino, after.st_mtime_ns, after.st_ctime_ns))
+        self.assertEqual(output.read_bytes(), PDF)
+        self.assertEqual(self.original.read_bytes(), PDF)
+
     def test_alternate_port_checks_every_live_use_and_preserves_local_checks(self):
         with self.modeled_capabilities(), self.as_writer():
             with self.open():
