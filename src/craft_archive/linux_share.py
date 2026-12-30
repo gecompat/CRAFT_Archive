@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 from hashlib import sha256
 import os
@@ -11,9 +11,10 @@ from pathlib import Path
 import stat
 import struct
 import sys
+from threading import Lock
 
 from .share_transfer import ShareCopyPlan, ShareObject, _NONCE, _digest_id, _filename
-from .transfer import _CHUNK, _errors, _key, _require
+from .transfer import CopyError, _CHUNK, _errors, _key, _require
 
 
 _BTIME_AND_INODE = 0x800 | 0x100
@@ -48,6 +49,38 @@ class Protection:
     target_owner: int
     parent_owner: int
     reader_gid: int | None = None
+
+
+@dataclass(frozen=True)
+class TargetMetadataCheck:
+    """One trusted, process-local channel for an independently held target.
+
+    Share one instance across all users of the same channel. The reader must
+    verify current casefold and directory-sync flags for this exact target and
+    mount on every call. It must retain the readable descriptor outside the
+    service. The callback receives neither names nor file handles.
+    """
+
+    binding: Protection
+    mounts: tuple[int, int, int, int]
+    recheck: Callable[[], bool] = field(repr=False)
+    _pid: int = field(default_factory=os.getpid, init=False)
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    def _verify(self, binding, mounts):
+        # A fork must never enter a lock inherited from another process.
+        local = self._pid == os.getpid()
+        if (local and type(self.binding) is Protection and self.binding == binding
+                and type(self.mounts) is tuple and len(self.mounts) == 4
+                and all(type(value) is int and value > 0 for value in self.mounts)
+                and self.mounts == mounts and callable(self.recheck)):
+            with self._lock:
+                try:
+                    if self.recheck() is True:
+                        return
+                except Exception:
+                    pass
+        raise CopyError("Share copy unconfirmed. Verify the target protection and reconcile the journal before retrying.")
 
 
 def _linux():
@@ -188,9 +221,12 @@ class LinuxShareStorage:
                  and not os.access(_proc(source), os.W_OK, effective_ids=True))
         _without_acl(stage, "access")
         _without_acl(stage, "default")
-        _require(_identity(self._metadata, self._route) == _identity(target, self._route)
-                 and _flags(self._metadata) & (_CASEFOLD | _DIRSYNC) == _CASEFOLD | _DIRSYNC
-                 and _flags(stage) & _DIRSYNC)
+        if type(self._metadata) is TargetMetadataCheck:
+            self._metadata._verify(self._binding, self._mounts)
+        else:
+            _require(_identity(self._metadata, self._route) == _identity(target, self._route)
+                     and _flags(self._metadata) & (_CASEFOLD | _DIRSYNC) == _CASEFOLD | _DIRSYNC)
+        _require(_flags(stage) & _DIRSYNC)
         attested = self._attest(self._binding, self._mounts)
         _require(type(attested) is Protection and attested == self._binding,
                  "The approved Share protection is unavailable. Reconfirm the storage binding.")
@@ -358,12 +394,16 @@ class LinuxShareStorage:
 
 
 @contextmanager
-def open_linux_share(source: Path, target: Path, staging: Path, *, target_metadata_fd: int,
+def open_linux_share(source: Path, target: Path, staging: Path, *, target_metadata_fd: int | None = None,
+                     target_metadata_check: TargetMetadataCheck | None = None,
                      binding: Protection, source_name: str, destination_name: str,
                      attest: Callable[[Protection, tuple[int, ...]], Protection]):
     """Open one bound ShareStorage. Attest under the operator's held protection scope."""
     with _errors(), ExitStack() as stack:
         route = _linux()
+        _require((type(target_metadata_fd) is int and target_metadata_fd >= 0 and target_metadata_check is None)
+                 or (target_metadata_fd is None and type(target_metadata_check) is TargetMetadataCheck),
+                 "Share copy unavailable. Confirm exactly one target metadata provider.")
         _require(type(binding) is Protection and callable(attest)
                  and _digest_id(binding.assignment) and _digest_id(binding.destination_scope)
                  and _filename(source_name) and _filename(destination_name)
@@ -386,8 +426,10 @@ def open_linux_share(source: Path, target: Path, staging: Path, *, target_metada
         expected = (binding.source, binding.target, binding.staging, binding.target_parent)
         observed, mounts = zip(*(_identity(fd, route) for fd in dirs), strict=True)
         _require(observed == expected and len(set(observed)) == 4 and mounts[1] == mounts[2] and _ext4(dirs[1]))
-        metadata = os.dup(target_metadata_fd)
-        stack.callback(os.close, metadata)
+        metadata = target_metadata_check
+        if target_metadata_fd is not None:
+            metadata = os.dup(target_metadata_fd)
+            stack.callback(os.close, metadata)
         raw_source = _named(dirs[0], source_name)
         _require(raw_source is not None)
         stack.callback(os.close, raw_source)
