@@ -65,11 +65,22 @@ process exit. An unsupported platform or a changed binding stops the operation.
   adapter reopens names without following symlinks, matches identities and pins
   the new mount's kernel-unique IDs. A changed device number is grounds for a
   separate operator review. Keep the same protected journal and collision scope.
-- Pass a separately trusted `target_metadata_fd` opened on the exact target in
-  the same mount view. The adapter uses it for the directory flags and performs
-  named lookup through the working descriptors. It never enumerates the target.
-  The service needs target write/search access without directory read through
-  its ordinary credentials. The app must keep the metadata descriptor private.
+- Choose exactly one way to check the target flags. The service needs write
+  and search access without ordinary directory read permission.
+  - For a service that must never receive a readable directory handle, pass
+    `target_metadata_check=TargetMetadataCheck(binding, mounts, recheck)`.
+    Construct it in the service process using the approved protection and
+    kernel-unique mount IDs for source, target, staging and target parent, in
+    that order. Share one instance per authenticated channel. Each live check
+    serializes a fresh call to `recheck()`. The independent reader must hold
+    the exact target in the service's mount view, verify its identity,
+    casefold and directory-sync flags, and return exactly `True` only for
+    the current request. Bind the channel to that service process and
+    approval. Never cache a successful answer. Rebind after a restart.
+  - Only a caller authorized to hold a readable directory handle may pass
+    `target_metadata_fd` for the exact target in the same mount view.
+    Although the adapter never lists that directory, the descriptor itself
+    can allow enumeration. Keep it outside processes that lack that authority.
 - Use an ext4 casefold and directory-sync target with a pre-existing, private
   directory-sync staging subdirectory on the same mount. Use trusted owners other
   than the service UID for the sticky target and its parent, and

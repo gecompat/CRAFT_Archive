@@ -13,6 +13,10 @@ records one receipt for a verified set of registered outputs and preserves the
 shared original. The caller supplies the stable operation binding and current
 authority for a retry.
 
+The [optional Linux storage binding](TRANSFER.md#optional-linux-storage-binding)
+can use a separate reader for target directory flags. Each deployment must
+qualify its protected channel and effective filesystem permissions before use.
+
 ## Planned work and evidence
 
 | Proposed work | Evidence needed |

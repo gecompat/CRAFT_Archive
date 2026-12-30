@@ -1,6 +1,7 @@
 """Exercise the gated adapter with a synthetic backing and independent Linux UID."""
 
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import stat
 import struct
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +18,65 @@ from craft_archive.share_transfer import ShareCopyPlan, confirm_share_copy, exec
 from craft_archive.transfer import CopyError
 
 from test_share_transfer import PDF
+
+
+class TargetChecks(unittest.TestCase):
+    def setUp(self):
+        self.binding = backing.Protection("a" * 64, "b" * 64,
+            *(backing.DirectoryIdentity(7, index, 100, 1) for index in range(1, 5)), 101, 101, (), 0, 0)
+        self.mounts = (10, 20, 20, 10)
+
+    def test_exact_fresh_proof_and_safe_failure(self):
+        replies = iter([True, False, 1, None])
+        check = backing.TargetMetadataCheck(self.binding, self.mounts, lambda: next(replies))
+        with patch.object(os, "getpid", return_value=os.getpid() + 1), self.assertRaises(CopyError):
+            check._verify(self.binding, self.mounts)
+        with self.assertRaises(CopyError):
+            check._verify(replace(self.binding, assignment="c" * 64), self.mounts)
+        with self.assertRaises(CopyError):
+            check._verify(self.binding, (10, 21, 21, 10))
+        check._verify(self.binding, self.mounts)
+        for _ in range(4):
+            with self.assertRaises(CopyError):
+                check._verify(self.binding, self.mounts)
+
+        def disconnected():
+            raise TimeoutError("synthetic transport detail")
+
+        failed = backing.TargetMetadataCheck(self.binding, self.mounts, disconnected)
+        with self.assertRaises(CopyError) as error:
+            failed._verify(self.binding, self.mounts)
+        self.assertNotIn("synthetic transport detail", str(error.exception))
+        self.assertIsNone(error.exception.__context__)
+
+    def test_one_outstanding_request_per_channel(self):
+        entered, waiting, concurrent, release = Event(), Event(), Event(), Event()
+
+        def reader():
+            if entered.is_set():
+                concurrent.set()
+                return True
+            entered.set()
+            return release.wait(5)
+
+        check = backing.TargetMetadataCheck(self.binding, self.mounts, reader)
+
+        def second():
+            waiting.set()
+            check._verify(self.binding, self.mounts)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(check._verify, self.binding, self.mounts)
+            self.assertTrue(entered.wait(5))
+            other = pool.submit(second)
+            try:
+                self.assertTrue(waiting.wait(5))
+                self.assertFalse(concurrent.wait(0.1))
+            finally:
+                release.set()
+            first.result(timeout=5)
+            other.result(timeout=5)
+            self.assertTrue(concurrent.is_set())
 
 
 class UnsupportedPlatform(unittest.TestCase):
@@ -219,6 +280,87 @@ class LinuxBacking(unittest.TestCase):
                     self.fail("An unrelated metadata FD was accepted.")
         finally:
             os.close(replacement)
+
+    def test_metadata_reply_lost_on_either_side_of_publication(self):
+        output = self.target / "Target.pdf"
+        lost = False
+
+        def recheck():
+            if lost:
+                raise TimeoutError
+            return True
+
+        with self.modeled_capabilities(), self.as_writer():
+            with self.open():
+                pass
+            reader = backing.TargetMetadataCheck(self.binding, self.mounts, recheck)
+            with self.open(target_metadata_fd=None, target_metadata_check=reader) as storage:
+                plan = ShareCopyPlan(self.binding.assignment, self.binding.destination_scope, "Source.pdf", "Target.pdf",
+                                     storage.review_source())
+                args = plan, plan.approval, self.journal, storage
+
+                def lose_at(step):
+                    original = getattr(storage, step)
+
+                    def interrupt(*a, **kw):
+                        nonlocal lost
+                        lost = True
+                        return original(*a, **kw)
+
+                    with patch.object(storage, step, interrupt), self.assertRaises(CopyError):
+                        execute_share_copy(*args, held=lambda: True)
+                    self.assertTrue(lost)
+
+                lose_at("publish")
+                self.assertFalse(output.exists())
+                staged, = self.stage.iterdir()
+                inode = staged.stat().st_ino
+                lost = False
+                lose_at("verify_published")
+                before = output.stat()
+                self.assertEqual(inode, before.st_ino)
+                with self.assertRaises(CopyError):
+                    confirm_share_copy(*args, held=lambda: True)
+                lost = False
+                self.assertEqual(confirm_share_copy(*args, held=lambda: True).operation, plan.approval)
+                after = output.stat()
+                self.assertEqual((before.st_ino, before.st_mtime_ns, before.st_ctime_ns),
+                                 (after.st_ino, after.st_mtime_ns, after.st_ctime_ns))
+        self.assertEqual(output.read_bytes(), PDF)
+        self.assertEqual(self.original.read_bytes(), PDF)
+
+    def test_alternate_port_checks_every_live_use_and_preserves_local_checks(self):
+        with self.modeled_capabilities(), self.as_writer():
+            with self.open():
+                pass
+        allowed = True
+        reader = backing.TargetMetadataCheck(self.binding, self.mounts, lambda: allowed)
+        with self.modeled_capabilities(), self.as_writer():
+            for value in (None, True, lambda: True):
+                with self.assertRaises(CopyError), self.open(target_metadata_fd=None, target_metadata_check=value):
+                    self.fail("An unbound check was accepted.")
+            with self.assertRaises(CopyError), self.open(target_metadata_check=reader):
+                self.fail("Two metadata providers were accepted.")
+            options = dict(target_metadata_fd=None, target_metadata_check=reader)
+            with self.open(**options) as storage:
+                plan = ShareCopyPlan(self.binding.assignment, self.binding.destination_scope, "Source.pdf", "Target.pdf",
+                                     storage.review_source())
+                allowed = False
+                with self.assertRaises(CopyError):
+                    execute_share_copy(plan, plan.approval, self.journal, storage, held=lambda: True)
+                allowed = True
+                receipt = execute_share_copy(plan, plan.approval, self.journal, storage, held=lambda: True)
+                allowed = False
+                with self.assertRaises(CopyError):
+                    confirm_share_copy(plan, plan.approval, self.journal, storage, held=lambda: True)
+            allowed = True
+            with self.open(**options) as fresh:
+                self.assertEqual(receipt, confirm_share_copy(plan, plan.approval, self.journal, fresh, held=lambda: True))
+            with patch.object(backing, "_flags", return_value=0), self.assertRaises(CopyError), self.open(**options):
+                self.fail("An unsynchronized staging directory was accepted.")
+            with self.assertRaises(CopyError), self.open(**options, attest=lambda *_: False):
+                self.fail("An unconfirmed protection hold was accepted.")
+        self.assertEqual(self.original.read_bytes(), PDF)
 
 
 if __name__ == "__main__":
