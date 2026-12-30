@@ -27,3 +27,11 @@ qualify its protected channel and effective filesystem permissions before use.
 | Connect scanner input and a supported local OCR worker. | Define trusted scanning and completion inputs, operational limits and caller safeguards for the deployed environment. The synthetic OCR exercise covers selected images and result admission. |
 
 These items are proposals. Future integration, deployment and use with real documents require separate approval and evidence.
+
+## Original files and storage
+
+Keep the original at its source when CRAFT can reliably resolve and access the correct revision under the current permissions. Search and later processing need the source reference, revision, provenance and access rules. Create a separate copy only for a configured purpose such as backup or archival. A source change or loss of access must be visible to the caller before it retries processing.
+
+When a user transfers a file to CRAFT and no reliable external original remains available, retain the submitted revision under the applicable retention rules. This supports repeat OCR, new embeddings or chunking, reclassification, analysis of previously unprocessed content, migration and restoration. Extracted text, metadata and embeddings describe the source and cannot in general restore the submitted file.
+
+Storage technology is a separate choice. Local files and authorized file shares remain the supported design baseline. Review future storage classes and backends against portability, rights, capacity, performance, replication and recovery. A new backend needs its own approval and evidence. Keep an archival transfer and permission to remove the source as separate decisions.
