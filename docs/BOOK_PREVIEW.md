@@ -1,0 +1,7 @@
+# Read-only book proposals
+
+Use Python 3.10+ and the local Archive package. From the project root follow the [test setup](../CONTRIBUTING.md#check-the-pilot) and run the test discovery command with the additional arguments `-p test_book_preview.py`. Five tests should pass. Only synthetic metadata is needed.
+
+The trusted host calls `craft_archive.book_preview.preview_books` with a snapshot of unique keys and SHA-256 revisions. Its authorization callback returns a frozen subset of these exact pairs before any reading. Bind this decision to the current request, including permission to view proposed paths. The trusted reader checks the revision, supplies the original filename and extracted evidence, and excludes protected documents. Do not pass client-selected code or catalog paths. The host supplies the classifier and the mapping of approved topic IDs to relative folders. Recheck permissions for each new request.
+
+The V4 callback receives evidence containing an id, title and ordered units. Its response must provide id, thema (empty for pending decisions), pfad for a topic, status, and optionally regeln. A callback failure discards the whole result. Conflicting proposed names are flagged case-insensitively. A relative target is never a transfer authorization. Existing destination files are not inspected. A separate inventory and destination check is required before any later action. The pilot has no conversion from these suggestions to file operations.

@@ -44,3 +44,5 @@ To follow a page reference through a confirmed move and return, run the [catalog
 Describe a fictional filing decision with the expected destination and one case where the operation must stop. Keep personal scans, actual folder names and file listings private.
 
 [Project plan](docs/PLAN.md) · [Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md) · [Apache 2.0 license](LICENSE)
+
+The [read-only book preview](docs/BOOK_PREVIEW.md) accepts an operator-supplied V4 classifier and returns relative topic suggestions without a transfer action.
