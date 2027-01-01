@@ -45,3 +45,7 @@ For each connection, identify the systems responsible for the original, metadata
 Authorize reads and writes independently in each direction and honor the permissions of the system that owns the affected data. A provider may read an approved scan to extract text when processing and transfer are permitted. It needs separate authorization to write the result back to a source application. Filing, replacement or removal of an original remains subject to its own approval and verification.
 
 Before choosing an integration, check its interfaces, compatibility, license terms, operating costs and failure behavior. Verify that retries preserve the original, respect current rights and avoid duplicate records or repeated writes. This section describes design requirements for future integrations.
+
+## Book preview
+
+The [read-only adapter](BOOK_PREVIEW.md) supports a trusted classifier and a revision-bound inventory. Live portal rollout, end-to-end rights verification on the target and future transfer approvals remain separate work.
